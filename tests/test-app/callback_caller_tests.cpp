@@ -72,7 +72,7 @@ namespace {
 	};
 }
 
-TEST_CASE("CallbackCaller - every subscriber is called, in subscription order", "[callback_caller]")
+TEST_CASE("CallbackCaller - every subscriber is called in subscription order", "[callback_caller]")
 {
 	CallbackCaller<Listener> caller;
 	std::vector<int> callLog;

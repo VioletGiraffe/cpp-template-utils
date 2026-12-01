@@ -233,7 +233,7 @@ TEST_CASE("chunked_deque - push_back keeps insertion order across block boundari
 	CHECK(deque.back() == 5);
 }
 
-TEST_CASE("chunked_deque - push_front reverses, and mixes with push_back", "[chunked_deque]")
+TEST_CASE("chunked_deque - push_front reverses and mixes with push_back", "[chunked_deque]")
 {
 	SECTION("Front only")
 	{
@@ -684,7 +684,7 @@ TEST_CASE("chunked_deque - iteration", "[chunked_deque]")
 	}
 }
 
-TEST_CASE("chunked_deque - operator[]", "[chunked_deque]")
+TEST_CASE("chunked_deque - subscript operator", "[chunked_deque]")
 {
 	SECTION("indexes follow iteration order across blocks")
 	{
@@ -926,7 +926,7 @@ TEST_CASE("chunked_deque - reserve", "[chunked_deque]")
 	}
 }
 
-TEST_CASE("chunked_deque - copy, move and swap", "[chunked_deque]")
+TEST_CASE("chunked_deque - copy / move / swap", "[chunked_deque]")
 {
 	chunked_deque<int, 3> source;
 	fillBack(source, { 1, 2, 3, 4, 5 });

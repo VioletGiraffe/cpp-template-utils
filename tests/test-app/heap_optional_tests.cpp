@@ -84,7 +84,7 @@ TEST_CASE("heap_optional moves transfer the allocation and leave the source empt
 	CHECK(&*assigned == storage);
 }
 
-TEST_CASE("heap_optional equality compares values, not allocations", "[heap_optional]")
+TEST_CASE("heap_optional equality compares values and not allocations", "[heap_optional]")
 {
 	const heap_optional<std::string> emptyA, emptyB;
 	const heap_optional<std::string> a{ std::string{ "a" } }, alsoA{ std::string{ "a" } }, b{ std::string{ "b" } };

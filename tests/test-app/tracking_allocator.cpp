@@ -9,7 +9,7 @@ RESTORE_COMPILER_WARNINGS
 #include <map>
 #include <vector>
 
-TEST_CASE("Allocator, std::map", "[allocator]") {
+TEST_CASE("Allocator with std::map", "[allocator]") {
 	std::map<int, int, std::less<int>, TrackingAllocator<std::pair<const int, int>>> m;
 	CHECK(m.get_allocator().bytes() == 40);
 
@@ -53,7 +53,7 @@ TEST_CASE("Allocator, std::map", "[allocator]") {
 	CHECK(b == 200);
 }
 
-TEST_CASE("Allocator, std::vector", "[allocator]") {
+TEST_CASE("Allocator with std::vector", "[allocator]") {
 	std::vector<int, TrackingAllocator<int>> m;
 	CHECK(m.get_allocator().bytes() == 0);
 

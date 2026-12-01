@@ -18,6 +18,10 @@ static_assert(!noexcept(EntropySeededRNG<int>::next()));
 
 namespace {
 
+	// Test names include these types, and must have no commas
+	using RNGFrom3To7 = RNG<int, 3, 7>;
+	using EntropySeededRNGFrom3To7 = EntropySeededRNG<int, 3, 7>;
+
 	// The first values a facade draws on a new thread, whose generator is seeded by that first draw
 	template <typename Facade>
 	[[nodiscard]] std::vector<uint64_t> firstDrawsOnNewThread(size_t count)
@@ -32,7 +36,7 @@ namespace {
 
 } // namespace
 
-TEMPLATE_TEST_CASE("RNG facades draw within their bounds and reach every value of a narrow range", "[random]", (RNG<int, 3, 7>), (EntropySeededRNG<int, 3, 7>))
+TEMPLATE_TEST_CASE("RNG facades draw within their bounds and reach every value of a narrow range", "[random]", RNGFrom3To7, EntropySeededRNGFrom3To7)
 {
 	std::set<int> drawn;
 	for (int i = 0; i < 1000; ++i)
@@ -50,7 +54,7 @@ TEMPLATE_TEST_CASE("RNG facades give each thread its own sequence", "[random]", 
 	CHECK(firstDrawsOnNewThread<TestType>(4) != firstDrawsOnNewThread<TestType>(4));
 }
 
-TEST_CASE("EntropySeededRNG seeds differ on every call, so processes draw different sequences", "[random]")
+TEST_CASE("EntropySeededRNG seeds differ on every call so processes draw different sequences", "[random]")
 {
 	CHECK(rng_detail::entropySeed() != rng_detail::entropySeed()); // Equal with probability 2^-64
 }

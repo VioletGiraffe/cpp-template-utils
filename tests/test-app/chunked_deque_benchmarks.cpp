@@ -406,7 +406,7 @@ TEST_CASE("Benchmark - push_front + pop_back", "[chunked_deque][!benchmark]")
 	RUN_FOR_EVERY_CONTAINER(benchmarkFifoFront);
 }
 
-TEST_CASE("Benchmark - traversal, begin to end", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - traversal from begin to end", "[chunked_deque][!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkTraversal);
 }

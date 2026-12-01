@@ -866,7 +866,7 @@ TEST_CASE("flat_map::insert restores the map when an element throws", "[flat-map
 	CHECK(map.find(2) == map.end());
 }
 
-TEST_CASE("flat_map operator[] inserts on a miss and preserves the value on a hit", "[flat-map]")
+TEST_CASE("flat_map subscript operator inserts on a miss and preserves the value on a hit", "[flat-map]")
 {
 	flat_map<int, int> map;
 
@@ -958,7 +958,7 @@ TEST_CASE("flat_set batch insertion keeps the first of several equivalent values
 	}
 }
 
-TEST_CASE("flat_set supports ordinary, sorted bulk, and batch insertion", "[flat-set]")
+TEST_CASE("flat_set supports ordinary / sorted bulk / batch insertion", "[flat-set]")
 {
 	flat_set<int> set{ 5, 2, 2 };
 	CHECK(set.insert(3).second);

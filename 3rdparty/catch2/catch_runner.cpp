@@ -12,6 +12,23 @@ DISABLE_COMPILER_WARNINGS
 #include "catch.hpp"
 RESTORE_COMPILER_WARNINGS
 
+// Reports the test names that do not run their test when passed on the command line
+[[nodiscard]] static bool everyTestNameSelectsItsTest()
+{
+	bool everyNameSelects = true;
+	for (const Catch::TestCase& test : Catch::getRegistryHub().getTestCaseRegistry().getAllTests())
+	{
+		if (Catch::parseTestSpec(test.name).matches(test))
+			continue;
+
+		everyNameSelects = false;
+		Catch::cerr() << test.lineInfo << ": error: test name \"" << test.name
+			<< "\" does not select its test on the command line, where ',', '[' and '\\' are Catch2 syntax\n";
+	}
+
+	return everyNameSelects;
+}
+
 int runCatchSession(int argc, char* argv[], const CatchRunOptions& options)
 {
 	Catch::Session session;
@@ -28,6 +45,9 @@ int runCatchSession(Catch::Session& session, int argc, char* argv[], const Catch
 
 	if (const int returnCode = session.applyCommandLine(argc, argv); returnCode != 0)
 		return returnCode;
+
+	if (!everyTestNameSelectsItsTest())
+		return 1;
 
 	if (options.beforeRun)
 		options.beforeRun();

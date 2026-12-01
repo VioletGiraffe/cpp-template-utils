@@ -19,6 +19,7 @@ struct CatchRunOptions {
 };
 
 // Every runner goes through one of these, so a hand-written main() cannot forget the process setup
+// Fails without running anything when a test's name does not select that test on the command line
 [[nodiscard]] int runCatchSession(int argc, char* argv[], const CatchRunOptions& options = {});
 // session must be the binary's only Catch::Session, with any extra command line options already added to its cli()
 [[nodiscard]] int runCatchSession(Catch::Session& session, int argc, char* argv[], const CatchRunOptions& options = {});

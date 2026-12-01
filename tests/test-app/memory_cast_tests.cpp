@@ -86,7 +86,7 @@ TEST_CASE("memory_cast: reads through a const pointer", "[memory_cast]") {
 	CHECK(memory_cast<uint64_t>(source) == original);
 }
 
-TEST_CASE("memory_cast: a non-const pointer reads the bytes, not the address", "[memory_cast]") {
+TEST_CASE("memory_cast: a non-const pointer reads the bytes and not the address", "[memory_cast]") {
 	const uint64_t original = 0x0123456789ABCDEFULL;
 
 	uint8_t buffer[sizeof(uint64_t)];
