@@ -2,14 +2,59 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <powrprof.h>
 
 #include <bit>
 #include <cstdint>
+#include <cstdio>
+#include <span>
 #include <vector>
+
+#pragma comment(lib, "PowrProf.lib")
+
+namespace performance_cores_detail {
+
+// Threads pinned to parked cores stall until the cores unpark
+inline void warnIfCoreParkingAllowed(bool hybrid)
+{
+	GUID* scheme = nullptr;
+	if (::PowerGetActiveScheme(nullptr, &scheme) != ERROR_SUCCESS)
+		return;
+
+	SYSTEM_POWER_STATUS powerStatus{};
+	const bool onBattery = ::GetSystemPowerStatus(&powerStatus) && powerStatus.ACLineStatus == 0;
+	const auto readPercent = onBattery ? &::PowerReadDCValueIndex : &::PowerReadACValueIndex;
+
+	// winnt.h's GUID_PROCESSOR_SETTINGS_SUBGROUP and GUID_PROCESSOR_CORE_PARKING_MIN_CORES(_1): DEFINE_GUID without INITGUID only declares them
+	static constexpr GUID processorSettings{ 0x54533251, 0x82be, 0x4824, { 0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00 } };
+	struct MinCoresSetting {
+		const char* name;
+		GUID guid;
+	};
+	static constexpr MinCoresSetting minCoresSettings[]{
+		{ "CPMINCORES", { 0x0cc5b647, 0xc1df, 0x4637, { 0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x83 } } },
+		{ "CPMINCORES1", { 0x0cc5b647, 0xc1df, 0x4637, { 0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x84 } } }, // for efficiency class 1, which only hybrid CPUs have
+	};
+
+	// Core parking is off only at 100%
+	for (const MinCoresSetting& setting : std::span{ minCoresSettings }.first(hybrid ? 2 : 1))
+	{
+		DWORD percent = 100;
+		if (readPercent(nullptr, scheme, &processorSettings, &setting.guid, &percent) == ERROR_SUCCESS && percent < 100)
+			std::fprintf(stderr, "Warning: core parking is on (%s is %lu%% on %s power in the active power plan): pinned threads may stall on parked cores. "
+				"To turn it off: powercfg /set%svalueindex SCHEME_CURRENT SUB_PROCESSOR %s 100, then powercfg /setactive SCHEME_CURRENT\n",
+				setting.name, percent, onBattery ? "battery" : "AC", onBattery ? "dc" : "ac", setting.name);
+	}
+
+	::LocalFree(scheme);
+}
+
+} // namespace performance_cores_detail
 #endif
 
 // Restricts the process to its fastest cores: on a hybrid CPU the performance cores, elsewhere every core.
 // Returns how many logical processors it now runs on, for sizing worker pools; 0 when the process stays unpinned.
+// Once pinned, warns on stderr when the active power plan allows core parking.
 // Windows only, processor group 0 only; returns 0 elsewhere.
 inline int pinToPerformanceCores()
 {
@@ -53,6 +98,7 @@ inline int pinToPerformanceCores()
 	if (fastestMask == 0 || !::SetProcessAffinityMask(process, fastestMask))
 		return 0;
 
+	performance_cores_detail::warnIfCoreParkingAllowed(fastestClass > 0);
 	return std::popcount(static_cast<uint64_t>(fastestMask));
 #else
 	return 0;
