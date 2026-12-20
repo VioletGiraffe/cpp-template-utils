@@ -37,6 +37,7 @@ INCLUDEPATH += ../..
 
 HEADERS += \
 	catch.hpp \
+	catch_benchmark_reporter.hpp \
 	catch_runner.h \
 	test_main.hpp
 

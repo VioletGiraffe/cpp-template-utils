@@ -12,6 +12,13 @@ DISABLE_COMPILER_WARNINGS
 #include "catch.hpp"
 RESTORE_COMPILER_WARNINGS
 
+// After catch.hpp: included first, it would bring in catch.hpp without CATCH_CONFIG_RUNNER
+#include "catch_benchmark_reporter.hpp"
+
+// CATCH_REGISTER_REPORTER pastes the type name into an identifier, so it needs an unqualified one
+using CatchBenchmarkFastestQuantileReporter = CatchBenchmark::FastestQuantileReporter;
+CATCH_REGISTER_REPORTER("fastest", CatchBenchmarkFastestQuantileReporter)
+
 // Reports the test names that do not run their test when passed on the command line
 [[nodiscard]] static bool everyTestNameSelectsItsTest()
 {

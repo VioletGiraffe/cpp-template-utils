@@ -1,15 +1,14 @@
 #pragma once
 
+// Not upstream Catch2, but kept beside the header it wraps
 // A Catch2 reporter for benchmarks of CPU- and memory-bound code, where interference only ever adds time:
 // preemption, interrupts, a busy sibling thread, a page fault. Under that one-sided noise the fastest samples
-// are the honest ones, so the reported figure is the mean of the fastest CATCH_BENCHMARK_FASTEST_FRACTION of
-// them. Against the plain minimum that rests on one observation, a mean over several is far steadier at the
-// sample counts a large suite can afford; min and median come along to show the spread.
+// are the honest ones, so the reported figure is the mean of the fastest third of them. Against the plain
+// minimum that rests on one observation, a mean over several is far steadier at the sample counts a large
+// suite can afford; min and median come along to show the spread.
 //
+// catch_runner.cpp registers it for every test binary: select it with -r fastest.
 // Pass --benchmark-no-analysis: this reads the raw samples, and Catch2's bootstrap is then pure cost.
-//
-// Define CATCH_BENCHMARK_REPORTER_IMPLEMENTATION in exactly one translation unit to register it, then select
-// it with -r fastest.
 
 #include "compiler/compiler_warnings_control.h"
 
@@ -24,15 +23,14 @@ RESTORE_COMPILER_WARNINGS
 #include <string>
 #include <vector>
 
-// The share of the samples, fastest first, that the reported mean is taken over.
-#ifndef CATCH_BENCHMARK_FASTEST_FRACTION
-#define CATCH_BENCHMARK_FASTEST_FRACTION (1.0 / 3.0)
-#endif
-
 namespace CatchBenchmark {
+
+// The share of the samples, fastest first, that the reported mean is taken over
+constexpr double fastestSampleFraction = 1.0 / 3.0;
 
 constexpr int nameColumnWidth = 38;
 constexpr int valueColumnWidth = 14;
+constexpr int iterationsColumnWidth = 8;
 
 [[nodiscard]] inline std::string formatDuration(double nanoseconds)
 {
@@ -65,7 +63,11 @@ public:
 	// The base implementations write into ConsoleReporter's benchmark table. None of them are called, so that
 	// table is never opened and its output cannot interleave with the lines written here.
 	void benchmarkPreparing(const std::string& name) override { _benchmarkName = name; }
-	void benchmarkStarting(const Catch::BenchmarkInfo& info) override { _sampleCount = info.samples; }
+	void benchmarkStarting(const Catch::BenchmarkInfo& info) override
+	{
+		_sampleCount = info.samples;
+		_iterationsPerSample = info.iterations;
+	}
 
 	void benchmarkFailed(const std::string& error) override
 	{
@@ -93,7 +95,8 @@ public:
 		stream << std::left << std::setw(nameColumnWidth) << _benchmarkName << std::right
 			<< std::setw(valueColumnWidth) << formatDuration(fastestMean)
 			<< std::setw(valueColumnWidth) << formatDuration(nanoseconds.front())
-			<< std::setw(valueColumnWidth) << formatDuration(median(nanoseconds)) << '\n';
+			<< std::setw(valueColumnWidth) << formatDuration(median(nanoseconds))
+			<< std::setw(iterationsColumnWidth) << _iterationsPerSample << '\n';
 	}
 
 	void testCaseStarting(const Catch::TestCaseInfo& info) override
@@ -106,7 +109,7 @@ public:
 	// Samples are already sorted here, so the count doubles as the index of the first one left out.
 	[[nodiscard]] static size_t fastestSampleCount(size_t sampleCount) noexcept
 	{
-		const auto share = static_cast<size_t>(static_cast<double>(sampleCount) * CATCH_BENCHMARK_FASTEST_FRACTION);
+		const auto share = static_cast<size_t>(static_cast<double>(sampleCount) * fastestSampleFraction);
 		return std::clamp<size_t>(share, 1, sampleCount);
 	}
 
@@ -129,20 +132,16 @@ private:
 			<< std::left << std::setw(nameColumnWidth) << "benchmark name" << std::right
 			<< std::setw(valueColumnWidth) << "fastest mean"
 			<< std::setw(valueColumnWidth) << "min"
-			<< std::setw(valueColumnWidth) << "median" << '\n'
-			<< std::string(nameColumnWidth + 3 * valueColumnWidth, '-') << '\n';
+			<< std::setw(valueColumnWidth) << "median"
+			<< std::setw(iterationsColumnWidth) << "iters" << '\n'
+			<< std::string(nameColumnWidth + 3 * valueColumnWidth + iterationsColumnWidth, '-') << '\n';
 	}
 
 	std::string _testCaseName;
 	std::string _benchmarkName;
 	int _sampleCount = 0;
+	int _iterationsPerSample = 0;
 	bool _headerPrinted = false;
 };
 
 }
-
-#ifdef CATCH_BENCHMARK_REPORTER_IMPLEMENTATION
-// CATCH_REGISTER_REPORTER pastes the type name into an identifier, so it needs an unqualified one.
-using CatchBenchmarkFastestQuantileReporter = CatchBenchmark::FastestQuantileReporter;
-CATCH_REGISTER_REPORTER("fastest", CatchBenchmarkFastestQuantileReporter)
-#endif

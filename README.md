@@ -75,3 +75,4 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | Header | Facility |
 |---|---|
 | `3rdparty/catch2/test_main.hpp` | A test binary's `main()`, running Catch2 with interactive failure dialogs and Windows power throttling disabled. With `NO_TEST_MAIN`, a hand-written `main()` calls `runCatchSession()`, optionally with its own `Catch::Session` for extra command line options. Both fail without running anything when a test name does not select its test on the command line. |
+| `3rdparty/catch2/catch_benchmark_reporter.hpp` | The `fastest` benchmark reporter, registered by the runner in every test binary (`-r fastest`): per benchmark, the mean of the fastest third of the samples, with min, median and iterations per sample. |
