@@ -17,6 +17,7 @@ RESTORE_COMPILER_WARNINGS
 
 // chunked_deque against std::deque. Every case is tagged [!benchmark], which Catch2 treats as hidden: the
 // binary with no arguments runs the tests only, `tests "[!benchmark]"` runs these.
+// [!benchmark] is their only tag: a spec naming any tag of a hidden case runs that case.
 //
 // Three element types, because MSVC's std::deque derives its block size from sizeof(T) and drops to a single
 // element per heap block above 8 bytes:
@@ -397,52 +398,52 @@ void benchmarkEraseEveryEighth()
 	driver<chunked_deque<std::string>>(); \
 	driver<std::deque<std::string>>()
 
-TEST_CASE("Benchmark - push_back growth", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - push_back growth", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkGrowthBack);
 }
 
-TEST_CASE("Benchmark - push_front growth", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - push_front growth", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkGrowthFront);
 }
 
-TEST_CASE("Benchmark - push_back + pop_front", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - push_back + pop_front", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkFifoBack);
 }
 
-TEST_CASE("Benchmark - push_front + pop_back", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - push_front + pop_back", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkFifoFront);
 }
 
-TEST_CASE("Benchmark - traversal from begin to end", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - traversal from begin to end", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkTraversal);
 }
 
-TEST_CASE("Benchmark - copy construction", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - copy construction", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkCopyConstruction);
 }
 
-TEST_CASE("Benchmark - random indexed read", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - random indexed read", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkRandomIndexedRead);
 }
 
-TEST_CASE("Benchmark - random insert", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - random insert", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkRandomInsert);
 }
 
-TEST_CASE("Benchmark - random erase", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - random erase", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkRandomErase);
 }
 
-TEST_CASE("Benchmark - erase every 8th in one pass", "[chunked_deque][!benchmark]")
+TEST_CASE("Benchmark - erase every 8th in one pass", "[!benchmark]")
 {
 	RUN_FOR_EVERY_CONTAINER(benchmarkEraseEveryEighth);
 }
