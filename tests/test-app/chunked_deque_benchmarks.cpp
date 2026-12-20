@@ -23,8 +23,15 @@ RESTORE_COMPILER_WARNINGS
 //   uint64_t  - two elements per block, the least bad of the three for std::deque
 //   payload64 - one block per element, and 64 bytes to move on every shift
 //   string100 - one block per element, plus an allocation inside the element; cheap to move
+// libstdc++'s std::deque holds 512-byte nodes instead, which makes it a far stronger opponent for the small types.
 //
 // Random positions are drawn outside every measured region: these cases measure the container, not the RNG.
+//
+// Run as `tests "[!benchmark]" --benchmark-samples 15 --benchmark-no-analysis --benchmark-warmup-time 50 -r fastest`.
+// Windows needs the 50 ms warmup: at 1 ms, push_back growth from 10'000 elements up reads 1.3-2.8x slow on both
+// containers, at the same iterations per sample. A Raspberry Pi 4 on Linux shows no such effect.
+//
+// Measurements and open leads: container/performance.md.
 
 namespace {
 
@@ -83,7 +90,7 @@ constexpr size_t maxElementCountForPerElementWork = isStdDeque<Container> ? 100'
 // the ceiling is the cost of the case rather than of the container.
 constexpr size_t maxElementCountForCopy = 100'000;
 
-// Reaching an interior position is O(n) on both sides: std::deque shifts the tail, chunked_deque walks to it.
+// Reaching an interior position is O(n) on both sides: std::deque shifts the shorter side, chunked_deque walks to it.
 constexpr size_t maxElementCountForPositionedWork = 100'000;
 
 // A pass erasing one element at a time is O(n^2) on std::deque, linear on chunked_deque.
@@ -101,6 +108,19 @@ void fill(Container& container, size_t elementCount)
 {
 	for (size_t i = 0; i < elementCount; ++i)
 		container.push_back(makeValue<typename Container::value_type>(i));
+}
+
+// Fills one container per run of the measured lambda, outside the measured region: the cases using it change the
+// container, so every run must start from a fresh one.
+// Holds every run's container at once: while estimating, Catch2 sets as many runs as fit in the warmup time.
+template <typename Container>
+[[nodiscard]] std::vector<Container> filledContainerPerRun(const Catch::Benchmark::Chronometer& meter, size_t elementCount)
+{
+	std::vector<Container> containers(static_cast<size_t>(meter.runs()));
+	for (Container& container : containers)
+		fill(container, elementCount);
+
+	return containers;
 }
 
 [[nodiscard]] std::vector<size_t> randomPositions(size_t count, size_t lowest, size_t pastHighest)
@@ -242,6 +262,7 @@ void benchmarkTraversal()
 	}
 }
 
+// storage_for keeps each copy alive past the measured region, so its destruction is not timed.
 template <typename Container>
 void benchmarkCopyConstruction()
 {
@@ -254,11 +275,9 @@ void benchmarkCopyConstruction()
 		{
 			Container source;
 			fill(source, elementCount);
+			std::vector<Catch::Benchmark::storage_for<Container>> copies(static_cast<size_t>(meter.runs()));
 
-			meter.measure([&source] {
-				Container copy{ source };
-				return copy.size();
-			});
+			meter.measure([&source, &copies](int run) { copies[static_cast<size_t>(run)].construct(source); });
 		};
 	}
 }
@@ -286,8 +305,6 @@ void benchmarkRandomIndexedRead()
 	}
 }
 
-// The insertions grow the container, so the fill is rebuilt inside the measured region. Subtract the
-// push_back growth case at the same size to isolate them.
 // Positions exclude the front and the end: those are push_front and push_back, measured on their own.
 template <typename Container>
 void benchmarkRandomInsert()
@@ -302,11 +319,10 @@ void benchmarkRandomInsert()
 			using T = typename Container::value_type;
 
 			const std::vector<size_t> positions = randomPositions(positionedOperationCount(elementCount), 1, elementCount);
+			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
-			meter.measure([&positions, elementCount] {
-				Container container;
-				fill(container, elementCount);
-
+			meter.measure([&positions, &containers](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
 				for (const size_t position : positions)
 					container.insert(std::next(container.cbegin(), static_cast<ptrdiff_t>(position)), makeValue<T>(position));
 
@@ -316,8 +332,6 @@ void benchmarkRandomInsert()
 	}
 }
 
-// The erasures consume the container, so the fill is rebuilt inside the measured region. Subtract the
-// push_back growth case at the same size to isolate them.
 template <typename Container>
 void benchmarkRandomErase()
 {
@@ -329,11 +343,10 @@ void benchmarkRandomErase()
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			const std::vector<size_t> positions = randomPositions(positionedOperationCount(elementCount), 0, elementCount);
+			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
-			meter.measure([&positions, elementCount] {
-				Container container;
-				fill(container, elementCount);
-
+			meter.measure([&positions, &containers](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
 				// The container shrinks as it goes, so a drawn position is folded into the current size.
 				for (const size_t position : positions)
 					container.erase(std::next(container.cbegin(), static_cast<ptrdiff_t>(position % container.size())));
@@ -344,8 +357,6 @@ void benchmarkRandomErase()
 	}
 }
 
-// The pass consumes the container, so the fill is rebuilt inside the measured region. Subtract the push_back
-// growth case at the same size to isolate the erasures.
 template <typename Container>
 void benchmarkEraseEveryEighth()
 {
@@ -356,10 +367,10 @@ void benchmarkEraseEveryEighth()
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			meter.measure([elementCount] {
-				Container container;
-				fill(container, elementCount);
+			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
+			meter.measure([&containers](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
 				size_t index = 0;
 				for (auto it = container.begin(); it != container.end(); ++index)
 				{

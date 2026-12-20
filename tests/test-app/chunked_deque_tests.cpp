@@ -134,26 +134,38 @@ namespace {
 
 	// Every operation is applied to both the container and a std::list holding the same sequence, and the two
 	// are compared after each one. Fixed seed: a failure has to be reproducible.
+	// An iterator to a random element is held across every operation, and checked after those that must leave it valid.
 	template <size_t BlockSize>
 	void compareAgainstList(unsigned seed, int operationCount)
 	{
 		chunked_deque<int, BlockSize> subject;
 		std::list<int> oracle;
 		std::mt19937 rng{ seed };
+		// The checks draw from their own engine, so adding or removing one never changes the operations a seed produces
+		std::mt19937 checkRng{ seed + 1'000'000u };
 		int nextValue = 0;
 
 		const auto randomIndex = [&rng](size_t size) { return static_cast<size_t>(rng() % size); };
+		const auto randomCheckIndex = [&checkRng](size_t size) { return static_cast<size_t>(checkRng() % size); };
+		const auto oracleAt = [&oracle](size_t index) { return *std::next(oracle.begin(), static_cast<ptrdiff_t>(index)); };
 
 		for (int operation = 0; operation < operationCount; ++operation)
 		{
 			const unsigned choice = rng() % 100;
 			CAPTURE(BlockSize, seed, operation, choice, oracle.size());
 
+			const bool holdsIterator = !oracle.empty();
+			const size_t heldIndex = holdsIterator ? randomCheckIndex(oracle.size()) : 0;
+			const auto held = holdsIterator ? iteratorAt(subject, heldIndex) : subject.end();
+			const int heldValue = holdsIterator ? *held : 0;
+			bool heldStaysValid = false;
+
 			if (choice < 25)
 			{
 				subject.push_back(nextValue);
 				oracle.push_back(nextValue);
 				++nextValue;
+				heldStaysValid = holdsIterator;
 			}
 			else if (choice < 45)
 			{
@@ -168,6 +180,7 @@ namespace {
 			}
 			else if (choice < 74 && !oracle.empty())
 			{
+				heldStaysValid = heldIndex + 1 < oracle.size();
 				subject.pop_back();
 				oracle.pop_back();
 			}
@@ -183,12 +196,14 @@ namespace {
 				const size_t index = randomIndex(oracle.size());
 				subject.erase(iteratorAt(subject, index));
 				oracle.erase(std::next(oracle.begin(), static_cast<ptrdiff_t>(index)));
+				heldStaysValid = index != heldIndex;
 			}
 			else if (choice < 99)
 			{
 				const auto isEven = [](const int value) noexcept { return value % 2 == 0; };
 				subject.remove_if(isEven);
 				oracle.remove_if(isEven);
+				heldStaysValid = holdsIterator && !isEven(heldValue);
 			}
 			else
 			{
@@ -199,10 +214,21 @@ namespace {
 			REQUIRE(subject.size() == oracle.size());
 			REQUIRE(subject.empty() == oracle.empty());
 			REQUIRE(contents(subject) == std::vector<int>(oracle.begin(), oracle.end()));
+			REQUIRE(contentsReversed(subject) == std::vector<int>(oracle.rbegin(), oracle.rend()));
 			if (!oracle.empty())
 			{
 				REQUIRE(subject.front() == oracle.front());
 				REQUIRE(subject.back() == oracle.back());
+				// operator[] counts from the nearer end: the first and the last index each take one direction
+				for (const size_t index : { size_t{ 0 }, oracle.size() - 1, randomCheckIndex(oracle.size()) })
+					REQUIRE(subject[index] == oracleAt(index));
+			}
+
+			if (heldStaysValid)
+			{
+				REQUIRE(*held == heldValue);
+				const auto heldInOracle = std::find(oracle.begin(), oracle.end(), heldValue);
+				REQUIRE(std::vector<int>(held, subject.end()) == std::vector<int>(heldInOracle, oracle.end()));
 			}
 		}
 	}
@@ -605,16 +631,45 @@ TEST_CASE("chunked_deque - insert reaches each of its placements", "[chunked_deq
 		CHECK(std::distance(deque.begin(), inserted) == 1); // The split must not have moved the returned position
 	}
 
-	SECTION("Splitting at the first slot of a block")
+	SECTION("A split relocates the smaller part of the block")
+	{
+		chunked_deque<int, 4> deque;
+		fillBack(deque, { 1, 2, 3, 4 });
+		const int* const two = &*iteratorAt(deque, 1);
+		const int* const four = &*iteratorAt(deque, 3);
+
+		deque.insert(iteratorAt(deque, 1), 9); // Before 2: only 1 lies below the split
+		CHECK(contents(deque) == std::vector<int>{ 1, 9, 2, 3, 4 });
+		CHECK(&*iteratorAt(deque, 2) == two);
+		CHECK(&*iteratorAt(deque, 4) == four);
+	}
+
+	SECTION("Between two full blocks, into a new block, relocating nothing")
 	{
 		chunked_deque<int, 2> deque;
 		fillBack(deque, { 1, 2, 3, 4 });
+		const int* const two = &*iteratorAt(deque, 1);
+		const int* const three = &*iteratorAt(deque, 2);
 
-		deque.insert(iteratorAt(deque, 2), 9); // Before 3, both neighbouring blocks full
+		deque.insert(iteratorAt(deque, 2), 9); // Before 3
 		CHECK(contents(deque) == std::vector<int>{ 1, 2, 9, 3, 4 });
+		CHECK(&*iteratorAt(deque, 1) == two);
+		CHECK(&*iteratorAt(deque, 3) == three);
 	}
 
-	SECTION("Repeated insertion at the same point keeps splitting")
+	SECTION("Into an empty block between the two neighbours")
+	{
+		chunked_deque<int, 2> deque;
+		fillBack(deque, { 1, 2, 3, 4, 5, 6 });
+		eraseValue(deque, 3);
+		eraseValue(deque, 4); // The middle block is now empty
+
+		deque.insert(iteratorAt(deque, 2), 9); // Before 5
+		CHECK(contents(deque) == std::vector<int>{ 1, 2, 9, 5, 6 });
+		CHECK(deque.allocated_block_count() == 3);
+	}
+
+	SECTION("Repeated insertion at the same point")
 	{
 		chunked_deque<int, 2> deque;
 		fillBack(deque, { 1, 2, 3, 4 });
@@ -741,6 +796,24 @@ TEST_CASE("chunked_deque - subscript operator", "[chunked_deque]")
 
 		for (size_t i = 0; i < deque.size(); ++i)
 			CHECK(deque[i] == static_cast<int>(i));
+	}
+
+	SECTION("both halves of 64-slot blocks with gaps, reached from either end")
+	{
+		chunked_deque<int> deque;
+		std::vector<int> expected;
+		for (int value = 0; value < 128; ++value)
+		{
+			deque.push_back(value);
+			if (value % 3 != 0)
+				expected.push_back(value);
+		}
+
+		deque.remove_if([](int value) { return value % 3 == 0; });
+
+		REQUIRE(deque.size() == expected.size());
+		for (size_t i = 0; i < expected.size(); ++i)
+			CHECK(deque[i] == expected[i]);
 	}
 }
 
@@ -1034,17 +1107,26 @@ TEST_CASE("chunked_deque - element lifetime", "[chunked_deque]")
 		CHECK(tracked::liveCount == static_cast<int>(deque.size()));
 	}
 
-	SECTION("A split moves the block's tail once per element")
+	SECTION("A split moves the smaller part of the block once per element")
 	{
-		chunked_deque<tracked, 4> deque;
-		for (int value = 0; value < 4; ++value)
-			deque.emplace_back(value);
+		// Before index 1, one element lies below the split; before index 3, one from it upwards; before index 2, two
+		// either way, and a tie moves the upper part
+		for (const auto& [insertAt, relocatedCount] : { std::pair{ size_t{ 1 }, 1 }, std::pair{ size_t{ 3 }, 1 }, std::pair{ size_t{ 2 }, 2 } })
+		{
+			CAPTURE(insertAt);
+			chunked_deque<tracked, 4> deque;
+			for (int value = 0; value < 4; ++value)
+				deque.emplace_back(value);
 
-		tracked::moveCount = 0;
-		deque.insert(iteratorAt(deque, 1), tracked{ 9 });
-		CHECK(tracked::moveCount <= 4); // Three relocated, plus the inserted one
-		CHECK(tracked::liveCount == 5);
-		CHECK(contents(deque) == std::vector<int>{ 0, 9, 1, 2, 3 });
+			tracked::moveCount = 0;
+			deque.insert(iteratorAt(deque, insertAt), tracked{ 9 });
+			CHECK(tracked::moveCount == relocatedCount + 1); // Plus the inserted element, moved in once
+			CHECK(tracked::liveCount == 5);
+
+			std::vector<int> expected{ 0, 1, 2, 3 };
+			expected.insert(expected.begin() + static_cast<ptrdiff_t>(insertAt), 9);
+			CHECK(contents(deque) == expected);
+		}
 	}
 
 	CHECK(tracked::liveCount == 0);
@@ -1071,29 +1153,60 @@ TEST_CASE("chunked_deque - a throwing constructor leaves the container unchanged
 {
 	chunked_deque<throws_on_nth, 2> deque;
 	throws_on_nth::constructionsUntilThrow = -1;
-	for (int value = 0; value < 4; ++value)
-		deque.emplace_back(value);
+	const auto fill = [&deque](int count) {
+		for (int value = 0; value < count; ++value)
+			deque.emplace_back(value);
+	};
 
-	SECTION("Mid-block")
+	// The retained spare block is released first, so only blocks the map still holds are counted
+	const auto blocksInUse = [&deque] {
+		deque.shrink_to_fit();
+		return deque.allocated_block_count();
+	};
+
+	SECTION("Into a free slot of the last block")
+	{
+		fill(3); // The second block holds one element
+		throws_on_nth::constructionsUntilThrow = 0;
+		CHECK_THROWS_AS(deque.emplace_back(9), std::runtime_error);
+		CHECK(contents(deque) == std::vector<int>{ 0, 1, 2 });
+		CHECK(blocksInUse() == 2);
+	}
+
+	SECTION("At the back, when a new block is needed")
+	{
+		fill(4);
+		throws_on_nth::constructionsUntilThrow = 0;
+		CHECK_THROWS_AS(deque.emplace_back(9), std::runtime_error);
+		CHECK(contents(deque) == std::vector<int>{ 0, 1, 2, 3 });
+		CHECK(blocksInUse() == 2);
+	}
+
+	SECTION("At the front, when a new block is needed")
+	{
+		fill(4);
+		throws_on_nth::constructionsUntilThrow = 0;
+		CHECK_THROWS_AS(deque.emplace_front(9), std::runtime_error);
+		CHECK(contents(deque) == std::vector<int>{ 0, 1, 2, 3 });
+		CHECK(blocksInUse() == 2);
+	}
+
+	SECTION("Into an empty container")
 	{
 		throws_on_nth::constructionsUntilThrow = 0;
 		CHECK_THROWS_AS(deque.emplace_back(9), std::runtime_error);
+		CHECK(deque.empty());
+		CHECK(deque.begin() == deque.end());
+		CHECK(blocksInUse() == 0);
 	}
 
-	SECTION("When a new block is needed")
+	SECTION("From an insertion that has to split a block")
 	{
-		deque.emplace_back(4); // Fills the last block... or starts one; either way the next push allocates
-		deque.emplace_back(5);
-		throws_on_nth::constructionsUntilThrow = 0;
-		CHECK_THROWS_AS(deque.emplace_back(9), std::runtime_error);
-	}
-
-	SECTION("From an insertion that had already split the block")
-	{
+		fill(4);
 		throws_on_nth::constructionsUntilThrow = 0;
 		CHECK_THROWS_AS(deque.emplace(iteratorAt(deque, 1), 9), std::runtime_error);
-		CHECK(deque.size() == 4);
-		CHECK(contents(deque) == std::vector<int>{ 0, 1, 2, 3 }); // The split moved elements but changed no order
+		CHECK(contents(deque) == std::vector<int>{ 0, 1, 2, 3 });
+		CHECK(blocksInUse() == 2); // The new element is constructed before the split moves anything
 	}
 
 	throws_on_nth::constructionsUntilThrow = -1;

@@ -8,6 +8,7 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 
 | Header | Facility |
 |---|---|
+| `compiler/compiler_hints.h` | `FORCE_INLINE`: a portable forced-inlining attribute for hot functions. |
 | `compiler/compiler_warnings_control.h` | Portable macros for saving/restoring diagnostic state, suppressing all or selected MSVC/Clang/GCC warnings, and marking variables unused. |
 | `lang/utils.hpp` | Short move alias plus macros that declare a type non-copyable or fully non-movable. |
 | `utility/macro_utils.h` | Expansion-aware token concatenation and stringification macros. |
