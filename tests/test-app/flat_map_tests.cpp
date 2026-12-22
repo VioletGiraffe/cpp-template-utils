@@ -564,6 +564,105 @@ TEST_CASE("flat_map survives a mapped value that throws while being inserted", "
 	CHECK(map.at(2).value == 20);
 }
 
+TEST_CASE("flat_map drops the new key when placing its mapped value throws", "[flat-map]")
+{
+	struct throwing_move
+	{
+		explicit throwing_move(int value): value(value) {}
+		throwing_move(throwing_move&& other): value(other.value)
+		{
+			if (value < 0)
+				throw std::runtime_error("move failed");
+		}
+		throwing_move& operator=(throwing_move&&) = default;
+
+		int value;
+	};
+
+	flat_map<int, throwing_move> map;
+	map.reserve(3);
+	map.try_emplace(1, 10);
+	map.try_emplace(3, 30);
+
+	CHECK_THROWS_AS(map.append_sorted_unique(5, -1), std::runtime_error);
+
+	CHECK((map.keys() == std::vector<int>{ 1, 3 }));
+	REQUIRE(map.values().size() == 2);
+	CHECK(map.at(1).value == 10);
+	CHECK(map.at(3).value == 30);
+}
+
+TEST_CASE("flat_map insertion accepts arguments that refer to its own entries", "[flat-map]")
+{
+	flat_map<int, int> map{ { 5, 6 }, { 7, 70 } };
+
+	// Spare capacity shifts the entries within their buffers, a full buffer is reallocated and freed
+	const bool spare_capacity = GENERATE(true, false);
+	CAPTURE(spare_capacity);
+	if (spare_capacity)
+		map.reserve(10);
+	else
+		map.shrink_to_fit();
+
+	const int& first_key = map.keys().front();
+	const int& first_value = map.values().front();
+
+	SECTION("try_emplace, the value is a key")
+	{
+		CHECK(map.try_emplace(1, first_key).second);
+		CHECK((map.keys() == std::vector<int>{ 1, 5, 7 }));
+		CHECK((map.values() == std::vector<int>{ 5, 6, 70 }));
+	}
+
+	SECTION("insert_or_assign, the value is a key")
+	{
+		CHECK(map.insert_or_assign(1, first_key).second);
+		CHECK((map.keys() == std::vector<int>{ 1, 5, 7 }));
+		CHECK((map.values() == std::vector<int>{ 5, 6, 70 }));
+	}
+
+	SECTION("append_sorted_unique, the value is a key")
+	{
+		CHECK(map.append_sorted_unique(9, first_key));
+		CHECK((map.keys() == std::vector<int>{ 5, 7, 9 }));
+		CHECK((map.values() == std::vector<int>{ 6, 70, 5 }));
+	}
+
+	SECTION("append_unsorted, the value is a key")
+	{
+		map.begin_batch();
+		map.append_unsorted(1, first_key);
+		map.end_batch();
+		CHECK((map.keys() == std::vector<int>{ 1, 5, 7 }));
+		CHECK((map.values() == std::vector<int>{ 5, 6, 70 }));
+	}
+
+	SECTION("try_emplace, the key is a mapped value")
+	{
+		CHECK(map.try_emplace(first_value, 60).second);
+		CHECK((map.keys() == std::vector<int>{ 5, 6, 7 }));
+		CHECK((map.values() == std::vector<int>{ 6, 60, 70 }));
+	}
+}
+
+TEST_CASE("flat_map insertion reads the key before moving from a value that contains it", "[flat-map]")
+{
+	struct named_item
+	{
+		std::string name;
+		int number;
+	};
+
+	const std::string name{ "a name long enough to defeat the small string optimization" };
+	named_item item{ name, 10 };
+
+	flat_map<std::string, named_item> map;
+	CHECK(map.try_emplace(item.name, std::move(item)).second);
+	REQUIRE(map.contains(name));
+	CHECK(map.at(name).name == name);
+	CHECK(map.at(name).number == 10);
+}
+
 TEST_CASE("aborting a batch restores the state from before begin_batch", "[flat-map][flat-set]")
 {
 	flat_map<int, int> map{ { 1, 10 }, { 3, 30 } };

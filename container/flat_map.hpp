@@ -672,9 +672,14 @@ private:
 	template <typename KeyArgument, typename... MappedArguments>
 	void insert_entry(size_type index, KeyArgument&& key, MappedArguments&&... mapped_arguments)
 	{
-		_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<KeyArgument>(key));
+		// Must be built before either vector changes: the arguments may refer to entries of this map
+		// Must be built key first: the key argument may refer to a part of the object the value is moved from
+		Key new_key(std::forward<KeyArgument>(key));
+		Mapped new_value(std::forward<MappedArguments>(mapped_arguments)...);
+
+		_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::move(new_key));
 		try {
-			_values.emplace(_values.begin() + static_cast<difference_type>(index), std::forward<MappedArguments>(mapped_arguments)...);
+			_values.emplace(_values.begin() + static_cast<difference_type>(index), std::move(new_value));
 		} catch (...) {
 			_keys.erase(_keys.begin() + static_cast<difference_type>(index));
 			throw;
