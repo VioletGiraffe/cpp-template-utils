@@ -370,6 +370,20 @@ public:
 	[[nodiscard]] FORCE_INLINE T& operator[](size_t index) noexcept { const auto [block, slot] = positionAt(index); return blockAt(block).at(slot); }
 	[[nodiscard]] FORCE_INLINE const T& operator[](size_t index) const noexcept { const auto [block, slot] = positionAt(index); return blockAt(block).at(slot); }
 
+	// The iterator to the element at index; end() for index == size().
+	// Linear in the block count like operator[], where std::next(begin(), index) steps through every element before it.
+	[[nodiscard]] FORCE_INLINE iterator nth(size_t index) noexcept
+	{
+		const auto [block, slot] = positionAtOrEnd(index);
+		return { this, block, slot };
+	}
+
+	[[nodiscard]] FORCE_INLINE const_iterator nth(size_t index) const noexcept
+	{
+		const auto [block, slot] = positionAtOrEnd(index);
+		return { this, block, slot };
+	}
+
 	template <typename... Args>
 	FORCE_INLINE T& emplace_back(Args&&... args)
 	{
@@ -616,6 +630,11 @@ private:
 		}
 
 		return { endOrdinal, 0 };
+	}
+
+	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> positionAtOrEnd(size_t index) const noexcept
+	{
+		return index == _size ? std::pair<size_t, size_t>{ endOrdinal, 0 } : positionAt(index);
 	}
 
 	[[nodiscard]] iterator backPositionIterator() noexcept

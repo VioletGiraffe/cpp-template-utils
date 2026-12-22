@@ -817,6 +817,48 @@ TEST_CASE("chunked_deque - subscript operator", "[chunked_deque]")
 	}
 }
 
+TEST_CASE("chunked_deque - nth", "[chunked_deque]")
+{
+	SECTION("agrees with std::next at every index, end() included")
+	{
+		chunked_deque<int, 4> deque;
+		for (int value = 0; value < 24; ++value)
+			deque.push_back(value);
+
+		// Leaves gaps, an emptied interior block and an emptied block at each end
+		deque.remove_if([](int value) { return value < 4 || (value >= 8 && value < 12) || value >= 20 || value % 3 == 0; });
+		const chunked_deque<int, 4>& constDeque = deque;
+
+		for (size_t i = 0; i <= deque.size(); ++i)
+		{
+			CHECK(deque.nth(i) == std::next(deque.begin(), static_cast<ptrdiff_t>(i)));
+			CHECK(constDeque.nth(i) == std::next(constDeque.begin(), static_cast<ptrdiff_t>(i)));
+		}
+	}
+
+	SECTION("an empty container yields end()")
+	{
+		chunked_deque<int, 4> deque;
+		CHECK(deque.nth(0) == deque.end());
+
+		// Unlike a container that never held anything, this one has a block map
+		deque.push_back(1);
+		deque.pop_back();
+		CHECK(deque.nth(0) == deque.end());
+	}
+
+	SECTION("inserts and erases at the index")
+	{
+		chunked_deque<int, 4> deque;
+		fillBack(deque, { 0, 1, 2, 3, 4, 5 });
+
+		deque.insert(deque.nth(3), 42);
+		deque.erase(deque.nth(1));
+		deque.insert(deque.nth(deque.size()), 43);
+		CHECK(contents(deque) == std::vector<int>{ 0, 2, 42, 3, 4, 5, 43 });
+	}
+}
+
 TEST_CASE("chunked_deque - block size edges", "[chunked_deque]")
 {
 	SECTION("One slot per block")
