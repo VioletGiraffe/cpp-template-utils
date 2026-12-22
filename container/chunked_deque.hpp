@@ -38,7 +38,7 @@ DISABLE_MSVC_WARNING(4324) // 'Block': structure was padded due to alignment spe
 //   Interior blocks may be empty; only the end operations release blocks, and only at the end they touch.
 //
 // Element requirements: destructible and move-constructible. insert() additionally requires a non-throwing
-// move: splitting a block relocates part of it, and a throw part-way would leave the sequence broken.
+// move: making room in a block relocates part of it, and a throw part-way would leave the sequence broken.
 //
 // Iterator validity:
 //   end() is never invalidated.
@@ -47,7 +47,7 @@ DISABLE_MSVC_WARNING(4324) // 'Block': structure was padded due to alignment spe
 //   push_back(), pop_back(), erase() and remove_if() leave the other iterators valid; emptying the container
 //   invalidates all.
 //   References to elements survive every operation but an insert() between two adjacent slots of one block,
-//   which splits that block by relocating its smaller part.
+//   which makes room by relocating some of that block's elements.
 template <typename T, size_t BlockSize = 64>
 class chunked_deque
 {
@@ -561,11 +561,12 @@ public:
 	}
 
 	// Inserts before pos: into a free slot next to the insertion point, else into an empty or a new block between pos
-	// and the element before it. Two adjacent slots of one block leave no such room, so that block is split.
+	// and the element before it. Two adjacent slots of one block leave no such room: elements of that block are
+	// shifted into its nearest free slot, or the block is split.
 	template <typename... Args>
 	iterator emplace(const_iterator pos, Args&&... args)
 	{
-		static_assert(std::is_nothrow_move_constructible_v<T>, "insert() relocates part of a block when it splits one");
+		static_assert(std::is_nothrow_move_constructible_v<T>, "insert() relocates part of a block to make room");
 
 		if (pos == cend())
 		{
@@ -593,7 +594,13 @@ public:
 			// Between two live slots of one block every slot is free, so this fails only when they are adjacent.
 			const uint64_t gap = ~blockAt(pos._blockOrdinal).mask & maskAbove(predecessor._slot) & maskBelow(pos._slot);
 			if (gap == 0)
+			{
+				const Shift shift = shortestShift(blockAt(pos._blockOrdinal).mask, pos._slot);
+				if (shift.elementCount <= maxShiftedElementCount)
+					return emplaceByShifting(pos._blockOrdinal, pos._slot, shift, std::forward<Args>(args)...);
+
 				return emplaceBySplitting(pos._blockOrdinal, pos._slot, std::forward<Args>(args)...);
+			}
 
 			return constructAt(pos._blockOrdinal, lowestSlot(gap));
 		}
@@ -967,6 +974,13 @@ private:
 		_mapHead = 0;
 	}
 
+	// Leaves the masks to the caller
+	static FORCE_INLINE void relocateElement(void* to, T& item) noexcept
+	{
+		::new (to) T(std::move(item));
+		item.~T();
+	}
+
 	// Moves the elements of `from` in `slots` into `to`, at consecutive slots from firstSlot, keeping their order.
 	static void relocateInto(Block& to, size_t firstSlot, Block& from, uint64_t slots) noexcept
 	{
@@ -974,14 +988,83 @@ private:
 		for (uint64_t rest = slots; rest != 0; rest &= rest - 1)
 		{
 			assert((to.mask & bitOf(toSlot)) == 0);
-			T& item = from.at(lowestSlot(rest));
-			::new (to.address(toSlot)) T(std::move(item));
+			relocateElement(to.address(toSlot), from.at(lowestSlot(rest)));
 			to.mask |= bitOf(toSlot);
-			item.~T();
 			++toSlot;
 		}
 
 		from.mask &= ~slots;
+	}
+
+	// The elements to move by one slot, up or down, to free a slot next to an insertion point
+	struct Shift
+	{
+		size_t elementCount;
+		bool isUp;
+	};
+
+	// BlockSize - 1 excludes only the full block.
+	// BlockSize / 4 is measured with std::string and std::function, against BlockSize / 8 and no limit: distant shifts cost more than a split.
+	static constexpr size_t maxShiftedElementCount = std::is_trivially_copyable_v<T> ? BlockSize - 1 : BlockSize / 4;
+
+	// The shift into the nearest free slot of the block, for an insertion before `slot` with a live slot just below it.
+	// elementCount is BlockSize if the block is full.
+	[[nodiscard]] static Shift shortestShift(uint64_t mask, size_t slot) noexcept
+	{
+		const uint64_t freeAbove = ~mask & slotsMask & maskAbove(slot);
+		const uint64_t freeBelow = ~mask & maskBelow(slot);
+		const size_t countUp = freeAbove != 0 ? lowestSlot(freeAbove) - slot : BlockSize;
+		const size_t countDown = freeBelow != 0 ? slot - 1 - highestSlot(freeBelow) : BlockSize;
+		return countUp <= countDown ? Shift{ countUp, true } : Shift{ countDown, false };
+	}
+
+	// The new element is constructed before anything moves: its arguments may refer to an element about to be relocated.
+	template <typename... Args>
+	iterator emplaceByShifting(size_t ordinal, size_t slot, Shift shift, Args&&... args)
+	{
+		T item(std::forward<Args>(args)...);
+
+		Block& block = blockAt(ordinal);
+		const size_t newSlot = shift.isUp ? slot : slot - 1;
+		if (shift.isUp)
+		{
+			shiftUp(block, slot, shift.elementCount);
+			block.mask |= bitOf(slot + shift.elementCount);
+		}
+		else
+		{
+			shiftDown(block, slot - shift.elementCount, shift.elementCount);
+			block.mask |= bitOf(slot - shift.elementCount - 1);
+		}
+
+		::new (block.address(newSlot)) T(std::move(item));
+		++_size;
+		assertOccupancyMatchesSize();
+		return { this, ordinal, newSlot };
+	}
+
+	// Relocates count adjacent elements, the lowest at firstSlot, one slot up. The slot above them must be free.
+	static void shiftUp(Block& block, size_t firstSlot, size_t count) noexcept
+	{
+		if constexpr (std::is_trivially_copyable_v<T>)
+			memmove(block.address(firstSlot + 1), block.address(firstSlot), count * sizeof(T));
+		else
+		{
+			for (size_t slot = firstSlot + count; slot > firstSlot; --slot)
+				relocateElement(block.address(slot), block.at(slot - 1));
+		}
+	}
+
+	// Relocates count adjacent elements, the lowest at firstSlot, one slot down. The slot below them must be free.
+	static void shiftDown(Block& block, size_t firstSlot, size_t count) noexcept
+	{
+		if constexpr (std::is_trivially_copyable_v<T>)
+			memmove(block.address(firstSlot - 1), block.address(firstSlot), count * sizeof(T));
+		else
+		{
+			for (size_t slot = firstSlot; slot < firstSlot + count; ++slot)
+				relocateElement(block.address(slot - 1), block.at(slot));
+		}
 	}
 
 	// Splits the block between `slot` and the live slot below it. The part with fewer elements moves into a new block

@@ -32,7 +32,7 @@ RESTORE_COMPILER_WARNINGS
 //
 // Random positions are drawn outside every measured region: these cases measure the container, not the RNG.
 //
-// Run as `tests "[!benchmark]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`: about a minute.
+// Run as `tests "[!benchmark]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`: about 80 seconds.
 // The warmup time defaults to 1 ms, see main.cpp.
 //
 // Measurements and open leads: container/performance.md.
@@ -84,7 +84,7 @@ template <typename T, size_t BlockSize> struct containerLabel<chunked_deque<T, B
 template <typename T, typename Allocator> struct containerLabel<std::deque<T, Allocator>> { static constexpr const char* name = "std::deque"; };
 template <typename T, typename Allocator> struct containerLabel<std::vector<T, Allocator>> { static constexpr const char* name = "std::vector"; };
 
-constexpr size_t elementCounts[] = { 50, 500, 1'000, 10'000, 100'000, 1'000'000 };
+constexpr size_t elementCounts[] = { 1, 4, 16, 50, 500, 1'000, 10'000, 100'000, 1'000'000 };
 
 template <typename Container> constexpr bool isChunkedDeque = false;
 template <typename T, size_t BlockSize> constexpr bool isChunkedDeque<chunked_deque<T, BlockSize>> = true;
@@ -112,13 +112,21 @@ constexpr size_t maxElementCountForPositionedWork = 100'000;
 template <typename Container>
 constexpr size_t maxElementCountForErasePass = isChunkedDeque<Container> ? 1'000'000 : 10'000;
 
+// Doubling by insertions is O(n^2) on every side; chunked_deque's step is a block, the others' an element.
+template <typename Container>
+constexpr size_t maxElementCountForDoubling = isChunkedDeque<Container> ? 10'000 : 1'000;
+
 // remove_if: every run needs a freshly filled container, and the fill takes far longer than the pass.
 constexpr size_t maxElementCountForRemoveIf = 100'000;
+
+// A floor for the cases that fill a container per run: the shorter a run, the more of them Catch2 makes, and each container holds
+// a block of its own, 4 KB for payload64.
+constexpr size_t minElementCountForContainerPerRun = 16;
 
 // Few enough that a positioned case leaves the container near the size it is named for.
 [[nodiscard]] size_t positionedOperationCount(size_t elementCount) noexcept
 {
-	return std::min<size_t>(64, elementCount / 2);
+	return std::min<size_t>(64, (elementCount + 1) / 2);
 }
 
 template <typename Container>
@@ -330,6 +338,9 @@ void benchmarkSparseSum()
 {
 	for (const size_t elementCount : elementCounts)
 	{
+		if (elementCount < 16) // The removal can leave fewer without any element
+			continue;
+
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			Container container;
@@ -439,7 +450,7 @@ void benchmarkInsert()
 {
 	for (const size_t elementCount : elementCounts)
 	{
-		if (elementCount > maxElementCountForPositionedWork)
+		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForPositionedWork)
 			continue;
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
@@ -460,12 +471,39 @@ void benchmarkInsert()
 	}
 }
 
+// As many insertions as the container holds elements. Unlike the few of the case above, they show how insertions slow down the later ones.
+template <typename Container>
+void benchmarkDoublingByInserts()
+{
+	for (const size_t elementCount : elementCounts)
+	{
+		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForDoubling<Container>)
+			continue;
+
+		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
+		{
+			using T = typename Container::value_type;
+
+			const std::vector<size_t> positions = randomPositions(elementCount, 1, elementCount);
+			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
+
+			meter.measure([&positions, &containers](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
+				for (const size_t position : positions)
+					container.insert(iteratorAt(container, position), makeValue<T>(position));
+
+				return container.size();
+			});
+		};
+	}
+}
+
 template <typename Container, auto iteratorTo>
 void benchmarkErase()
 {
 	for (const size_t elementCount : elementCounts)
 	{
-		if (elementCount > maxElementCountForPositionedWork)
+		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForPositionedWork)
 			continue;
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
@@ -495,7 +533,7 @@ void benchmarkEraseEveryEighth()
 {
 	for (const size_t elementCount : elementCounts)
 	{
-		if (elementCount > maxElementCountForErasePass<Container>)
+		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForErasePass<Container>)
 			continue;
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
@@ -525,7 +563,7 @@ void benchmarkRemoveIf()
 {
 	for (const size_t elementCount : elementCounts)
 	{
-		if (elementCount > maxElementCountForRemoveIf)
+		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForRemoveIf)
 			continue;
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
@@ -637,6 +675,11 @@ TEST_CASE("Benchmark - random indexed read", "[!benchmark]")
 TEST_CASE("Benchmark - insert at index", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkInsertAtIndex);
+}
+
+TEST_CASE("Benchmark - doubling by inserts", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkDoublingByInserts);
 }
 
 TEST_CASE("Benchmark - erase at index", "[!benchmark]")

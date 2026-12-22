@@ -3,7 +3,7 @@
 ## chunked_deque
 
 Measured with `tests/test-app/chunked_deque_benchmarks.cpp`; its header has the run command and the element types.
-Figures under Improvements are speedups over the previous state. All are from Release builds: 15 samples, two interleaved passes, mean of the fastest third. The lookup, copy, `for_each`, `remove_if` and cached push position entries use the fastest sample instead: the PC was not fully idle.
+Figures under Improvements are speedups over the previous state. All are from Release builds: 15 samples, two interleaved passes, mean of the fastest third. The lookup, copy, `for_each`, `remove_if` and shifting insert entries, and all under Rejected, use the fastest sample instead: the PC was not fully idle.
 x86 is MSVC 19.52 on an i5-12600K, pinned to the P-cores; the Pi is a Raspberry Pi 4 with Clang 22 (GCC 14 for the lookup, copy and `for_each` entries), pinned to one core.
 
 ### Against std::vector and std::deque
@@ -26,13 +26,15 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 | Copy construction | 0.13-0.48 for `uint64_t`, 0.53-3.3 for the others | 1.6-18 |
 | Random indexed read, 50 elements | 0.10-0.33 | 0.26-0.34 |
 | Random indexed read, 10'000 elements | 0.01-0.04 | 0.02-0.04 |
-| Insert at an index, 50 elements | 0.19-1.9 | 0.73-1.3 |
-| Insert at an index, 10'000 elements | 5.0-61 | 17-32 |
+| Insert at an index, 50 elements | 0.39-3.1 | 1.0-2.1 |
+| Insert at an index, 10'000 elements | 4.9-77 | 19-42 |
+| Doubling by inserts at an index, 1000 elements | 1.7-34 | 8.0-17 |
 | Erase at an index, 50 elements | 0.63-7.2 | 1.4-3.7 |
 | Erase at an index, 10'000 elements | 17-400 | 44-220 |
 | `remove_if` / `std::erase_if` of every 8th | 0.64-1.03 for `uint64_t`, 0.96-4.9 for the others | 1.1-5.3 |
 | `remove_if` / `std::erase_if` of a random half | 0.88-5.4 | 1.1-7.8 |
 
+- Below 50 elements, against `std::deque`: growth from 1 to 16 elements is 1.3-11x faster, push and pop at opposite ends 0.53-0.95x. Traversal at 1 element is 0.32-0.50x by iterator, 0.35-0.63x with `for_each`.
 - Suits: edits in the middle of a large sequence, elements that are expensive to move, references that must stay valid.
 - Does not suit: data that is mostly read, above all small elements, indexed access, and traversal after heavy erasure. `for_each` narrows the gap, but does not close it for small elements.
 - "Erase every 8th in one pass" reads up to 1500x, but erases one element at a time: on the other containers `std::erase_if` is the fair comparison.
@@ -93,9 +95,19 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
   - x86, a random half removed, from 10'000 elements: `uint64_t` and `payload64` 3.0-5.8x faster, `std::function` 1.6-2.6x, `string100` 1.2-1.4x. Up to 1000 elements 0.79-1.24x.
   - Cost: matches in a regular pattern, which the CPU predicts. Every 8th removed: 0.74-1.1x under MSVC, 0.53-1.0x under clang-cl, about 0.2-0.4 ns per element at the worst.
   - Rejected: one mask write per block with the branch kept. No faster on random matches under MSVC, and 0.41-0.64x on every 8th for `uint64_t` and `payload64` under clang-cl.
+- **Insertion by shifting within a block** (2026-12)
+  - Slow: an insertion between two adjacent elements always split their block, even one with free slots. Every such insertion added a block, which all later lookups had to pass.
+  - Fix: the elements up to the block's nearest free slot are shifted by one; only a full block is split. Types that are not trivially copyable are also split when more than a quarter of a block would have to move.
+  - x86, 64 insertions at an index: 1.4-3.4x faster at 16 elements, 0.96-2.2x at 50, 1.06-2.3x at 500 and 1000, 0.95-1.24x above.
+  - x86, doubling the container by insertions: 1.5-2.7x at 16 and 50 elements, 2.2-6.2x at 500 and 1000, 6.0-13x at 10'000.
+  - Rejected: no limit on the shifted elements. `std::function` at 50 elements fell to 0.35-0.55x.
+  - Rejected: a limit of an eighth of a block. Doubling 10'000 `string100` or `std::function` elements gained 3.9-5.3x, against 5.9-8.2x with a quarter.
 
 ### Rejected
 
+- **Keeping the last block linked when the container empties** (2026-12), instead of returning it to the reserve and fetching it again for the next push.
+  - Saves 0.3-1.4 ns when a queue goes between 0 and 1 elements; nothing clear from 16 elements up, and some `uint64_t` cases down to 0.83x.
+  - It would also give up the invariant that an empty container has no blocks in its map.
 - **Cached push position** (2026-12): pointer to the last block and its next free slot as members, so that a push needs neither the block map nor a scan of the mask.
   - The mask and the size still need an update on every push. The position must stay correct through every operation that changes the last block or its last element.
   - Recomputed inside the push: `uint64_t` push_back growth 1.1-1.5x under MSVC, but `payload64` 0.33-0.62x under clang-cl.

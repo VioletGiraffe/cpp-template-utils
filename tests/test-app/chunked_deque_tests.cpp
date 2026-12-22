@@ -16,7 +16,9 @@ RESTORE_COMPILER_WARNINGS
 #include <random>
 #include <ranges>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // The default block size is otherwise never instantiated: every test names one explicitly.
@@ -687,6 +689,71 @@ TEST_CASE("chunked_deque - insert reaches each of its placements", "[chunked_deq
 		CHECK(&*iteratorAt(deque, 4) == four);
 	}
 
+	SECTION("Shifting towards the nearest free slot of the block")
+	{
+		chunked_deque<int, 8> deque;
+		fillBack(deque, { 1, 2, 3, 4, 5, 6, 7 });
+		deque.pop_front(); // 2 to 7 at slots 1 to 6: slots 0 and 7 are free
+		const int* const two = &*iteratorAt(deque, 0);
+		const int* const seven = &*iteratorAt(deque, 5);
+
+		auto inserted = deque.insert(iteratorAt(deque, 1), 10); // Before 3: only 2 moves, down
+		CHECK(*inserted == 10);
+		CHECK(contents(deque) == std::vector<int>{ 2, 10, 3, 4, 5, 6, 7 });
+		CHECK(&*iteratorAt(deque, 0) == two - 1);
+		CHECK(&*iteratorAt(deque, 6) == seven);
+
+		inserted = deque.insert(iteratorAt(deque, 5), 11); // Before 6: 6 and 7 move, up
+		CHECK(*inserted == 11);
+		CHECK(contents(deque) == std::vector<int>{ 2, 10, 3, 4, 5, 11, 6, 7 });
+		CHECK(&*iteratorAt(deque, 0) == two - 1);
+		CHECK(&*iteratorAt(deque, 7) == seven + 1);
+		CHECK(deque.allocated_block_count() == 1);
+	}
+
+	SECTION("At every position of a block, with its one free slot anywhere")
+	{
+		// int is shifted by memmove whatever the distance, tracked one by one or by splitting the block
+		const auto check = []<typename T>(std::type_identity<T>) {
+			for (size_t freeSlot = 0; freeSlot < 16; ++freeSlot)
+			{
+				for (size_t insertAt = 0; insertAt <= 15; ++insertAt)
+				{
+					CAPTURE(freeSlot, insertAt);
+					chunked_deque<T, 16> deque;
+					std::vector<int> expected;
+					for (int value = 0; value < 16; ++value)
+					{
+						deque.push_back(T{ value });
+						if (static_cast<size_t>(value) != freeSlot)
+							expected.push_back(value);
+					}
+
+					deque.erase(iteratorAt(deque, freeSlot));
+					const auto inserted = deque.insert(iteratorAt(deque, insertAt), T{ 99 });
+					expected.insert(expected.begin() + static_cast<ptrdiff_t>(insertAt), 99);
+
+					REQUIRE(static_cast<int>(*inserted) == 99);
+					REQUIRE(contents(deque) == expected);
+					REQUIRE(contentsReversed(deque) == std::vector<int>(expected.rbegin(), expected.rend()));
+				}
+			}
+		};
+
+		check(std::type_identity<int>{});
+		tracked::reset();
+		check(std::type_identity<tracked>{});
+		CHECK(tracked::liveCount == 0);
+	}
+
+	SECTION("A copy of an element that the insertion shifts")
+	{
+		chunked_deque<int, 8> deque;
+		fillBack(deque, { 1, 2, 3, 4 });
+		deque.insert(iteratorAt(deque, 1), deque.back());
+		CHECK(contents(deque) == std::vector<int>{ 1, 4, 2, 3, 4 });
+	}
+
 	SECTION("Between two full blocks, into a new block, relocating nothing")
 	{
 		chunked_deque<int, 2> deque;
@@ -1332,6 +1399,25 @@ TEST_CASE("chunked_deque - element lifetime", "[chunked_deque]")
 		CHECK(tracked::liveCount == static_cast<int>(deque.size()));
 	}
 
+	SECTION("A shift moves few elements, a split takes over when the free slot is far")
+	{
+		// 32 slots: at most 8 elements are shifted. 20 elements leave slots 20 to 31 free.
+		for (const auto& [insertAt, relocatedCount, blockCount] : { std::tuple{ size_t{ 12 }, 8, size_t{ 1 } }, std::tuple{ size_t{ 11 }, 9, size_t{ 2 } } })
+		{
+			CAPTURE(insertAt);
+			chunked_deque<tracked, 32> deque;
+			for (int value = 0; value < 20; ++value)
+				deque.emplace_back(value);
+
+			tracked::moveCount = 0;
+			deque.emplace(iteratorAt(deque, insertAt), 99);
+			// A shift also moves the new element into its slot, a split constructs it there
+			CHECK(tracked::moveCount == relocatedCount + (blockCount == 1 ? 1 : 0));
+			CHECK(deque.allocated_block_count() == blockCount);
+			CHECK(tracked::liveCount == 21);
+		}
+	}
+
 	SECTION("A split moves the smaller part of the block once per element")
 	{
 		// Before index 1, one element lies below the split; before index 3, one from it upwards; before index 2, two
@@ -1423,6 +1509,17 @@ TEST_CASE("chunked_deque - a throwing constructor leaves the container unchanged
 		CHECK(deque.empty());
 		CHECK(deque.begin() == deque.end());
 		CHECK(blocksInUse() == 0);
+	}
+
+	SECTION("From an insertion that has to shift elements")
+	{
+		chunked_deque<throws_on_nth, 8> items;
+		for (int value = 0; value < 4; ++value)
+			items.emplace_back(value);
+
+		throws_on_nth::constructionsUntilThrow = 0;
+		CHECK_THROWS_AS(items.emplace(iteratorAt(items, 3), 9), std::runtime_error);
+		CHECK(contents(items) == std::vector<int>{ 0, 1, 2, 3 });
 	}
 
 	SECTION("From an insertion that has to split a block")
