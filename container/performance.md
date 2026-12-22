@@ -3,7 +3,7 @@
 ## chunked_deque
 
 Measured with `tests/test-app/chunked_deque_benchmarks.cpp`; its header has the run command and the element types.
-Figures under Improvements are speedups over the previous state. All are from Release builds: 15 samples, two interleaved passes, mean of the fastest third. The lookup, copy and `for_each` entries use the fastest sample instead: the PC was not fully idle.
+Figures under Improvements are speedups over the previous state. All are from Release builds: 15 samples, two interleaved passes, mean of the fastest third. The lookup, copy, `for_each`, `remove_if` and cached push position entries use the fastest sample instead: the PC was not fully idle.
 x86 is MSVC 19.52 on an i5-12600K, pinned to the P-cores; the Pi is a Raspberry Pi 4 with Clang 22 (GCC 14 for the lookup, copy and `for_each` entries), pinned to one core.
 
 ### Against std::vector and std::deque
@@ -30,7 +30,8 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 | Insert at an index, 10'000 elements | 5.0-61 | 17-32 |
 | Erase at an index, 50 elements | 0.63-7.2 | 1.4-3.7 |
 | Erase at an index, 10'000 elements | 17-400 | 44-220 |
-| `remove_if` / `std::erase_if` of every 8th | 0.50-0.62 for `uint64_t`, 1.1-4.6 for the others | 1.2-5.4 |
+| `remove_if` / `std::erase_if` of every 8th | 0.64-1.03 for `uint64_t`, 0.96-4.9 for the others | 1.1-5.3 |
+| `remove_if` / `std::erase_if` of a random half | 0.88-5.4 | 1.1-7.8 |
 
 - Suits: edits in the middle of a large sequence, elements that are expensive to move, references that must stay valid.
 - Does not suit: data that is mostly read, above all small elements, indexed access, and traversal after heavy erasure. `for_each` narrows the gap, but does not close it for small elements.
@@ -74,6 +75,7 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
   - x86, indexed read: clang-cl 1.5-3.2x faster at every size; MSVC 1.7-3.4x up to 1000 elements, 0.95-1.6x above. Erasure at an index under clang-cl: 1.5-2.1x from 10'000 elements. Pi, indexed read: 1.05-3.7x.
   - The full block needs a branch with a result of its own: Clang folds `mask == full ? 64 : popcount(mask)` back into the plain popcount.
   - Rejected: a branch-free (SWAR) selection of the slot. Faster than the bit loop with gaps under MSVC (up to 1.4x), but insertion at an index fell to 0.6-0.9x up to 1000 elements.
+  - Rejected: the gap check without the full-block branch. Erasure at an index fell to 0.76-0.87x up to 1000 elements under MSVC, for all types but `string100`.
 - **Copy construction by blocks** (2026-12)
   - Slow: a copy pushed the elements one by one.
   - Fix: for trivially copyable types, a block without gaps is copied with `memcpy`. The copy still has no gaps, whatever the source has.
@@ -83,10 +85,37 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
   - Fix: `for_each` runs a plain loop over a block without gaps, and scans the mask in a register otherwise.
   - x86, against iterating: `uint64_t` 3.0-6.7x faster, the others 1.0-3.9x; after removing 75% at random 3.9-5.1x and 1.0-3.9x. Pi: 0.93-2.7x, with gaps 0.98-2.4x.
   - With gaps, MSVC needs both `tzcnt` in place of `bsf` and the next mask computed before the call. Either alone left `std::function` elements up to 1.7x slower than iterating.
-  - Rejected: the same loop order in `remove_if`, 0.75-0.86x for `uint64_t` and `std::function` under MSVC.
+  - Rejected: one loop over each run of adjacent elements, for blocks with and without gaps alike. As fast without gaps, but only 0.6-1.5x against iterating with them.
+  - Code placement alone changes `for_each` over `uint64_t` with gaps by up to 1.7x under MSVC, from 500 to 10'000 elements: two builds with identical instructions for it ran at either speed.
+- **`remove_if` without a branch per element** (2026-12)
+  - Slow: when the matches follow no pattern, the CPU mispredicts the branch on the predicate's result.
+  - Fix: the matches of a block are collected as bits without a branch, then destroyed, and the mask and the size are written once per block.
+  - x86, a random half removed, from 10'000 elements: `uint64_t` and `payload64` 3.0-5.8x faster, `std::function` 1.6-2.6x, `string100` 1.2-1.4x. Up to 1000 elements 0.79-1.24x.
+  - Cost: matches in a regular pattern, which the CPU predicts. Every 8th removed: 0.74-1.1x under MSVC, 0.53-1.0x under clang-cl, about 0.2-0.4 ns per element at the worst.
+  - Rejected: one mask write per block with the branch kept. No faster on random matches under MSVC, and 0.41-0.64x on every 8th for `uint64_t` and `payload64` under clang-cl.
+
+### Rejected
+
+- **Cached push position** (2026-12): pointer to the last block and its next free slot as members, so that a push needs neither the block map nor a scan of the mask.
+  - The mask and the size still need an update on every push. The position must stay correct through every operation that changes the last block or its last element.
+  - Recomputed inside the push: `uint64_t` push_back growth 1.1-1.5x under MSVC, but `payload64` 0.33-0.62x under clang-cl.
+  - Recomputed by the operations that change it, the better shape:
+
+    | Case | MSVC | clang-cl |
+    |---|---|---|
+    | push_back + pop_front, `uint64_t` | 1.05-1.18 | 1.03-1.30 |
+    | push_back + pop_front, `std::function` | 1.07-1.15 | 1.03-1.18 |
+    | push_back growth, `uint64_t` | 0.92-1.08 | 0.96-1.19 |
+    | push_back growth, `payload64` | 0.97-1.06 | 0.79-1.01 |
+    | Fill then drain, `payload64` | 0.90-0.95 | 0.95-1.08 |
+    | push_front + pop_back, `uint64_t` | 0.89-1.04 | 0.95-1.03 |
+    | `remove_if` (before it lost its branch), `uint64_t` | 0.82-0.91 | 1.05-1.33 |
+
+  - The queue gain is at most about 0.5 ns per push and pop, and other cases lose as much. Not measured on the Pi.
 
 ### Open leads
 
+- Pi, GCC 14: iterating over `std::function` elements after removing 75% at random runs up to 1.3x slower since the lookup, copy and `for_each` changes, up to 1000 elements. The iterator code is the same; x86 does not show it.
 - MSVC 19.52 on an i5-12600K: random insert and erase (through `std::next`, not `nth()`) from 10'000 elements up run 3-4% slower than with the hot members left to the inliner and a bound-checked iterator fast path, although the `std::advance` walk that dominates both cases is shorter now.
   - Not code placement: 0-48 bytes of nop ahead of the loop move either build by 2-6% and keep the gap.
   - Next step: VTune on the walk.

@@ -14,6 +14,7 @@ RESTORE_COMPILER_WARNINGS
 #include <iterator>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 // chunked_deque against std::deque, and against std::vector where its interface fits the case.
@@ -518,9 +519,9 @@ void benchmarkEraseEveryEighth()
 	}
 }
 
-// The idiomatic form of the pass above
-template <typename Container>
-void benchmarkRemoveIfEveryEighth()
+// matchesFor(elementCount) returns the predicate over element indexes; it is called outside the measured region.
+template <typename Container, auto matchesFor>
+void benchmarkRemoveIf()
 {
 	for (const size_t elementCount : elementCounts)
 	{
@@ -530,16 +531,37 @@ void benchmarkRemoveIfEveryEighth()
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
+			const auto matches = matchesFor(elementCount);
 
-			meter.measure([&containers](int run) {
+			meter.measure([&containers, &matches](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
 				size_t index = 0;
-				removeIf(container, [&index](const auto&) { return index++ % 8 == 0; });
+				removeIf(container, [&index, &matches](const auto&) { return matches(index++); });
 				return container.size();
 			});
 		};
 	}
 }
+
+[[nodiscard]] auto everyEighth(size_t /*elementCount*/)
+{
+	return [](size_t index) { return index % 8 == 0; };
+}
+
+// Every run repeats the same flags, which the CPU presumably learns up to 1'000 elements: a branch on them costs time from 10'000 up.
+[[nodiscard]] auto randomHalf(size_t elementCount)
+{
+	std::mt19937 rng{ 20260829u };
+	std::vector<uint8_t> flags(elementCount);
+	for (uint8_t& flag : flags)
+		flag = static_cast<uint8_t>(rng() & 1);
+
+	return [flags = std::move(flags)](size_t index) { return flags[index] != 0; };
+}
+
+// The idiomatic form of the pass above
+template <typename Container> void benchmarkRemoveIfEveryEighth() { benchmarkRemoveIf<Container, everyEighth>(); }
+template <typename Container> void benchmarkRemoveIfRandomHalf() { benchmarkRemoveIf<Container, randomHalf>(); }
 
 }
 
@@ -641,4 +663,9 @@ TEST_CASE("Benchmark - erase every 8th in one pass", "[!benchmark]")
 TEST_CASE("Benchmark - remove_if every 8th", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkRemoveIfEveryEighth);
+}
+
+TEST_CASE("Benchmark - remove_if random half", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkRemoveIfRandomHalf);
 }

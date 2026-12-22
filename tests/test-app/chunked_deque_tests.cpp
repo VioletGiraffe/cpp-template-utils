@@ -565,6 +565,48 @@ TEST_CASE("chunked_deque - remove_if", "[chunked_deque]")
 		CHECK(contents(deque) == std::vector<int>{ 1, 2 });
 	}
 
+	SECTION("Tests every element once, in order, in blocks with gaps too")
+	{
+		eraseValue(deque, 1);
+		eraseValue(deque, 5);
+		const std::vector<int> before = contents(deque);
+
+		std::vector<int> tested;
+		const size_t removedCount = deque.remove_if([&tested](int value) {
+			tested.push_back(value);
+			return value % 2 == 0;
+		});
+
+		CHECK(tested == before);
+
+		std::vector<int> expected = before;
+		CHECK(removedCount == std::erase_if(expected, [](int value) { return value % 2 == 0; }));
+		CHECK(contents(deque) == expected);
+	}
+
+	SECTION("A throwing predicate leaves its block and the later ones unchanged")
+	{
+		tracked::reset();
+		{
+			chunked_deque<tracked, 4> items;
+			for (int value = 0; value < 12; ++value)
+				items.emplace_back(value);
+
+			// Throws at the third element of the second block, after a match in that block
+			CHECK_THROWS_AS(items.remove_if([](const tracked& item) -> bool {
+				if (item.value == 6)
+					throw std::runtime_error("predicate");
+
+				return item.value % 2 == 0;
+			}), std::runtime_error);
+
+			CHECK(contents(items) == std::vector<int>{ 1, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
+			CHECK(items.size() == 10);
+			CHECK(tracked::liveCount == 10);
+		}
+		CHECK(tracked::liveCount == 0);
+	}
+
 	SECTION("Whole interior blocks may be emptied")
 	{
 		CHECK(deque.remove_if([](const int value) { return value >= 4 && value <= 6; }) == 3);
