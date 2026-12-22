@@ -4,7 +4,9 @@
 // Declares the runner without Catch2 itself: catch_runner.cpp holds the implementation, compiled by catch2.pro or CMakeLists.txt into
 // catch2_runner, or into one source by test_main.hpp
 
+#include <chrono>
 #include <functional>
+#include <optional>
 #include <stdint.h>
 
 namespace Catch {
@@ -16,6 +18,8 @@ struct CatchRunOptions {
 	uint32_t* randomSeed = nullptr;
 	// Called once the command line is parsed, so the options hold their values
 	std::function<void()> beforeRun;
+	// Unset: Catch2's own default, 100 ms. --benchmark-warmup-time overrides either.
+	std::optional<std::chrono::milliseconds> benchmarkWarmupTime = std::nullopt;
 };
 
 // Every runner goes through one of these, so a hand-written main() cannot forget the process setup

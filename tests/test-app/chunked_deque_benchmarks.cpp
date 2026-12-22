@@ -10,27 +10,29 @@ RESTORE_COMPILER_WARNINGS
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <iterator>
 #include <random>
 #include <string>
 #include <vector>
 
-// chunked_deque against std::deque. Every case is tagged [!benchmark], which Catch2 treats as hidden: the
-// binary with no arguments runs the tests only, `tests "[!benchmark]"` runs these.
+// chunked_deque against std::deque, and against std::vector where its interface fits the case.
+// Every case is tagged [!benchmark], which Catch2 treats as hidden: the binary with no arguments runs the tests only,
+// `tests "[!benchmark]"` runs these.
 // [!benchmark] is their only tag: a spec naming any tag of a hidden case runs that case.
 //
-// Three element types, because MSVC's std::deque derives its block size from sizeof(T) and drops to a single
-// element per heap block above 8 bytes:
-//   uint64_t  - two elements per block, the least bad of the three for std::deque
+// The element types. MSVC's std::deque derives its block size from sizeof(T) and drops to a single element per heap block
+// above 8 bytes:
+//   uint64_t  - two elements per block, the least bad of the four for std::deque
 //   payload64 - one block per element, and 64 bytes to move on every shift
 //   string100 - one block per element, plus an allocation inside the element; cheap to move
+//   function  - one block per element; a std::function with its target stored inline, so a move is an indirect call under MSVC and libc++
 // libstdc++'s std::deque holds 512-byte nodes instead, which makes it a far stronger opponent for the small types.
 //
 // Random positions are drawn outside every measured region: these cases measure the container, not the RNG.
 //
-// Run as `tests "[!benchmark]" --benchmark-samples 15 --benchmark-no-analysis --benchmark-warmup-time 50 -r fastest`.
-// Windows needs the 50 ms warmup: at 1 ms, push_back growth from 10'000 elements up reads 1.3-2.8x slow on both
-// containers, at the same iterations per sample. A Raspberry Pi 4 on Linux shows no such effect.
+// Run as `tests "[!benchmark]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`: about a minute.
+// The warmup time defaults to 1 ms, see main.cpp.
 //
 // Measurements and open leads: container/performance.md.
 
@@ -60,21 +62,31 @@ static_assert(sizeof(longStringLiteral) == 101);
 // back(), not size(): reads through to the heap buffer instead of the string object.
 [[nodiscard]] uint64_t valueOf(const std::string& item) noexcept { return static_cast<uint64_t>(item.back()); }
 
+using function = std::function<uint64_t()>;
+[[nodiscard]] uint64_t valueOf(const function& item) { return item(); }
+
 template <typename T> [[nodiscard]] T makeValue(size_t i);
 template <> uint64_t makeValue<uint64_t>(size_t i) { return static_cast<uint64_t>(i); }
 template <> payload64 makeValue<payload64>(size_t i) { return payload64{ static_cast<uint64_t>(i) }; }
 template <> std::string makeValue<std::string>(size_t) { return std::string{ longStringLiteral }; }
+// 8 bytes of capture: stored inline by every standard library
+template <> function makeValue<function>(size_t i) { return [value = static_cast<uint64_t>(i)] { return value; }; }
 
 template <typename T> struct typeLabel;
 template <> struct typeLabel<uint64_t> { static constexpr const char* name = "uint64_t"; };
 template <> struct typeLabel<payload64> { static constexpr const char* name = "payload64"; };
 template <> struct typeLabel<std::string> { static constexpr const char* name = "string100"; };
+template <> struct typeLabel<function> { static constexpr const char* name = "function"; };
 
 template <typename Container> struct containerLabel;
 template <typename T, size_t BlockSize> struct containerLabel<chunked_deque<T, BlockSize>> { static constexpr const char* name = "chunked_deque"; };
 template <typename T, typename Allocator> struct containerLabel<std::deque<T, Allocator>> { static constexpr const char* name = "std::deque"; };
+template <typename T, typename Allocator> struct containerLabel<std::vector<T, Allocator>> { static constexpr const char* name = "std::vector"; };
 
 constexpr size_t elementCounts[] = { 50, 500, 1'000, 10'000, 100'000, 1'000'000 };
+
+template <typename Container> constexpr bool isChunkedDeque = false;
+template <typename T, size_t BlockSize> constexpr bool isChunkedDeque<chunked_deque<T, BlockSize>> = true;
 
 template <typename Container> constexpr bool isStdDeque = false;
 template <typename T, typename Allocator> constexpr bool isStdDeque<std::deque<T, Allocator>> = true;
@@ -87,16 +99,20 @@ template <typename T, typename Allocator> constexpr bool isStdDeque<std::deque<T
 template <typename Container>
 constexpr size_t maxElementCountForPerElementWork = isStdDeque<Container> ? 100'000 : 1'000'000;
 
-// Copy construction: both containers copy every element, and a string100 copy is an allocation of its own, so
+// Copy construction: every container copies each element, and a string100 copy is an allocation of its own, so
 // the ceiling is the cost of the case rather than of the container.
 constexpr size_t maxElementCountForCopy = 100'000;
 
-// Reaching an interior position is O(n) on both sides: std::deque shifts the shorter side, chunked_deque walks to it.
+// An insertion or erasure at a position is O(n) on every side: std::deque shifts the shorter side, std::vector the tail,
+// chunked_deque counts through the blocks or walks to the position.
 constexpr size_t maxElementCountForPositionedWork = 100'000;
 
-// A pass erasing one element at a time is O(n^2) on std::deque, linear on chunked_deque.
+// A pass erasing one element at a time is linear on chunked_deque, O(n^2) on the others.
 template <typename Container>
-constexpr size_t maxElementCountForErasePass = isStdDeque<Container> ? 10'000 : 1'000'000;
+constexpr size_t maxElementCountForErasePass = isChunkedDeque<Container> ? 1'000'000 : 10'000;
+
+// remove_if: every run needs a freshly filled container, and the fill takes far longer than the pass.
+constexpr size_t maxElementCountForRemoveIf = 100'000;
 
 // Few enough that a positioned case leaves the container near the size it is named for.
 [[nodiscard]] size_t positionedOperationCount(size_t elementCount) noexcept
@@ -124,6 +140,15 @@ template <typename Container>
 	return containers;
 }
 
+template <typename Container, typename Pred>
+void removeIf(Container& container, Pred pred)
+{
+	if constexpr (isChunkedDeque<Container>)
+		container.remove_if(pred);
+	else
+		std::erase_if(container, pred);
+}
+
 [[nodiscard]] std::vector<size_t> randomPositions(size_t count, size_t lowest, size_t pastHighest)
 {
 	std::mt19937 rng{ 20260829u };
@@ -141,7 +166,29 @@ template <typename Container>
 		+ ", " + std::to_string(elementCount);
 }
 
-// Destruction is inside the measured region: both containers pay it, and for the types that allocate per
+// For about the first 1500 fills of a process, the Windows heap returns the freed memory to the system and every fill faults it
+// back in: growth reads up to 3x slower. The large fills settle it for the 1'000'000-element cases.
+// chunked_deque<payload64>, 1'000'000 still varies 2x between passes.
+void settleHeap()
+{
+#ifdef _WIN32
+	[[maybe_unused]] static const bool settled = [] {
+		const auto fillRepeatedly = [](int times, size_t elementCount) {
+			for (int i = 0; i < times; ++i)
+			{
+				chunked_deque<payload64> container;
+				fill(container, elementCount);
+			}
+		};
+
+		fillRepeatedly(3'000, 10'000);
+		fillRepeatedly(60, 1'000'000);
+		return true;
+	}();
+#endif
+}
+
+// Destruction is inside the measured region: every container pays it, and for the types that allocate per
 // element it is the other half of what this case exists to show.
 template <typename Container>
 void benchmarkGrowthBack()
@@ -263,6 +310,59 @@ void benchmarkTraversal()
 	}
 }
 
+// The label is the size before three quarters of the elements are removed at random: chunked_deque steps over the gaps,
+// the others close them.
+template <typename Container>
+void benchmarkSparseTraversal()
+{
+	for (const size_t elementCount : elementCounts)
+	{
+		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
+		{
+			Container container;
+			fill(container, elementCount);
+			std::mt19937 rng{ 20260829u };
+			removeIf(container, [&rng](const auto&) { return rng() % 4 != 0; });
+
+			meter.measure([&container] {
+				uint64_t sum = 0;
+				for (const auto& item : container)
+					sum += valueOf(item);
+
+				return sum;
+			});
+		};
+	}
+}
+
+// A queue filled in one burst and drained in another. The container outlives the runs, so a fill reuses what the drain left allocated.
+template <typename Container>
+void benchmarkFillThenDrain()
+{
+	for (const size_t elementCount : elementCounts)
+	{
+		if (elementCount > maxElementCountForPerElementWork<Container>)
+			continue;
+
+		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
+		{
+			Container container;
+
+			meter.measure([&container, elementCount] {
+				fill(container, elementCount);
+				uint64_t sum = 0;
+				while (!container.empty())
+				{
+					sum += valueOf(container.front());
+					container.pop_front();
+				}
+
+				return sum;
+			});
+		};
+	}
+}
+
 // storage_for keeps each copy alive past the measured region, so its destruction is not timed.
 template <typename Container>
 void benchmarkCopyConstruction()
@@ -283,7 +383,7 @@ void benchmarkCopyConstruction()
 	}
 }
 
-// chunked_deque counts live elements through the blocks to reach an index, std::deque computes it.
+// chunked_deque counts live elements through the blocks to reach an index, the others compute it.
 template <typename Container>
 void benchmarkRandomIndexedRead()
 {
@@ -306,9 +406,24 @@ void benchmarkRandomIndexedRead()
 	}
 }
 
-// Positions exclude the front and the end: those are push_front and push_back, measured on their own.
 template <typename Container>
-void benchmarkRandomInsert()
+[[nodiscard]] auto iteratorAt(const Container& container, size_t index)
+{
+	if constexpr (isChunkedDeque<Container>)
+		return container.nth(index);
+	else
+		return container.cbegin() + static_cast<ptrdiff_t>(index);
+}
+
+template <typename Container>
+[[nodiscard]] auto iteratorByWalkTo(const Container& container, size_t index)
+{
+	return std::next(container.cbegin(), static_cast<ptrdiff_t>(index));
+}
+
+// Positions exclude the front and the end: those are push_front and push_back, measured on their own.
+template <typename Container, auto iteratorTo>
+void benchmarkInsert()
 {
 	for (const size_t elementCount : elementCounts)
 	{
@@ -325,7 +440,7 @@ void benchmarkRandomInsert()
 			meter.measure([&positions, &containers](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
 				for (const size_t position : positions)
-					container.insert(std::next(container.cbegin(), static_cast<ptrdiff_t>(position)), makeValue<T>(position));
+					container.insert(iteratorTo(container, position), makeValue<T>(position));
 
 				return container.size();
 			});
@@ -333,8 +448,8 @@ void benchmarkRandomInsert()
 	}
 }
 
-template <typename Container>
-void benchmarkRandomErase()
+template <typename Container, auto iteratorTo>
+void benchmarkErase()
 {
 	for (const size_t elementCount : elementCounts)
 	{
@@ -350,13 +465,18 @@ void benchmarkRandomErase()
 				Container& container = containers[static_cast<size_t>(run)];
 				// The container shrinks as it goes, so a drawn position is folded into the current size.
 				for (const size_t position : positions)
-					container.erase(std::next(container.cbegin(), static_cast<ptrdiff_t>(position % container.size())));
+					container.erase(iteratorTo(container, position % container.size()));
 
 				return container.size();
 			});
 		};
 	}
 }
+
+template <typename Container> void benchmarkInsertAtIndex() { benchmarkInsert<Container, iteratorAt<Container>>(); }
+template <typename Container> void benchmarkEraseAtIndex() { benchmarkErase<Container, iteratorAt<Container>>(); }
+template <typename Container> void benchmarkInsertAfterWalk() { benchmarkInsert<Container, iteratorByWalkTo<Container>>(); }
+template <typename Container> void benchmarkEraseAfterWalk() { benchmarkErase<Container, iteratorByWalkTo<Container>>(); }
 
 template <typename Container>
 void benchmarkEraseEveryEighth()
@@ -387,63 +507,116 @@ void benchmarkEraseEveryEighth()
 	}
 }
 
+// The idiomatic form of the pass above
+template <typename Container>
+void benchmarkRemoveIfEveryEighth()
+{
+	for (const size_t elementCount : elementCounts)
+	{
+		if (elementCount > maxElementCountForRemoveIf)
+			continue;
+
+		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
+		{
+			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
+
+			meter.measure([&containers](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
+				size_t index = 0;
+				removeIf(container, [&index](const auto&) { return index++ % 8 == 0; });
+				return container.size();
+			});
+		};
+	}
 }
 
-// The container-and-type set lives here alone, so a fourth type is one line rather than one per case.
-#define RUN_FOR_EVERY_CONTAINER(driver) \
-	driver<chunked_deque<uint64_t>>(); \
-	driver<std::deque<uint64_t>>(); \
-	driver<chunked_deque<payload64>>(); \
-	driver<std::deque<payload64>>(); \
-	driver<chunked_deque<std::string>>(); \
-	driver<std::deque<std::string>>()
+}
+
+// The containers of a case, for one element type
+#define CHUNKED_DEQUE(driver, T) driver<chunked_deque<T>>()
+#define DEQUES(driver, T) driver<chunked_deque<T>>(); driver<std::deque<T>>()
+#define DEQUES_AND_VECTOR(driver, T) DEQUES(driver, T); driver<std::vector<T>>()
+
+// The set of element types lives here alone, so a fifth type is one line rather than one per case.
+#define RUN_FOR_EVERY_TYPE(containers, driver) \
+	settleHeap(); \
+	containers(driver, uint64_t); \
+	containers(driver, payload64); \
+	containers(driver, std::string); \
+	containers(driver, function)
 
 TEST_CASE("Benchmark - push_back growth", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkGrowthBack);
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkGrowthBack);
 }
 
 TEST_CASE("Benchmark - push_front growth", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkGrowthFront);
+	RUN_FOR_EVERY_TYPE(DEQUES, benchmarkGrowthFront);
 }
 
 TEST_CASE("Benchmark - push_back + pop_front", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkFifoBack);
+	RUN_FOR_EVERY_TYPE(DEQUES, benchmarkFifoBack);
 }
 
 TEST_CASE("Benchmark - push_front + pop_back", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkFifoFront);
+	RUN_FOR_EVERY_TYPE(DEQUES, benchmarkFifoFront);
+}
+
+TEST_CASE("Benchmark - fill then drain", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES, benchmarkFillThenDrain);
 }
 
 TEST_CASE("Benchmark - traversal from begin to end", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkTraversal);
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkTraversal);
+}
+
+TEST_CASE("Benchmark - traversal with gaps", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkSparseTraversal);
 }
 
 TEST_CASE("Benchmark - copy construction", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkCopyConstruction);
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkCopyConstruction);
 }
 
 TEST_CASE("Benchmark - random indexed read", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkRandomIndexedRead);
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkRandomIndexedRead);
 }
 
+TEST_CASE("Benchmark - insert at index", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkInsertAtIndex);
+}
+
+TEST_CASE("Benchmark - erase at index", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkEraseAtIndex);
+}
+
+// These two reach the position through std::next: on the other containers that is the same as going by index.
 TEST_CASE("Benchmark - random insert", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkRandomInsert);
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkInsertAfterWalk);
 }
 
 TEST_CASE("Benchmark - random erase", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkRandomErase);
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkEraseAfterWalk);
 }
 
 TEST_CASE("Benchmark - erase every 8th in one pass", "[!benchmark]")
 {
-	RUN_FOR_EVERY_CONTAINER(benchmarkEraseEveryEighth);
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkEraseEveryEighth);
+}
+
+TEST_CASE("Benchmark - remove_if every 8th", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkRemoveIfEveryEighth);
 }

@@ -50,6 +50,10 @@ int runCatchSession(Catch::Session& session, int argc, char* argv[], const Catch
 	if (options.randomSeed)
 		session.cli(session.cli() | Catch::clara::Opt(*options.randomSeed, "std::random seed")["--std-seed"]("std::random seed"));
 
+	// Before the command line is parsed, which overrides it
+	if (options.benchmarkWarmupTime)
+		session.configData().benchmarkWarmupTime = options.benchmarkWarmupTime->count();
+
 	if (const int returnCode = session.applyCommandLine(argc, argv); returnCode != 0)
 		return returnCode;
 
