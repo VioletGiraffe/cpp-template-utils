@@ -30,7 +30,13 @@ Whole vectors also move in and out without an element-by-element pass. `std::mov
 
 Both flat containers support ordinary insertion, merging a sorted range, inserting a range in any order, `append_sorted_unique()`, and batched unsorted appends. Between `begin_batch()` and `end_batch()`, ordered operations and iteration are invalid. Finalization sorts only the appended tail and merges it with the existing prefix. A tail or sorted range starting past the last existing key skips the merge entirely, so growing a container by repeated appends never rebuilds it. Existing entries win conflicts with a batch, and the first batch entry wins duplicates within that batch. `insert(first, last)` and the initializer-list `insert()` sort and merge a range under those same rules, leaving the container unchanged if constructing an element throws. `insert_sorted()` is the cheaper path when the range is known to be ordered. `abort_batch()` instead discards the appended tail and restores the state from before `begin_batch()`; `clear()` ends an open batch by discarding the container. A failed `end_batch()` leaves the batch open, so `abort_batch()` remains available and lookups keep asserting until it runs.
 
-Key equality uses `operator==` when the compared types provide it and comparator equivalence otherwise. When both are available, they must describe the same equivalence relation.
+Two keys are the same when the comparator orders neither before the other; a key's own `operator==` is never used to find or deduplicate. As in `std::map`, NaN is not a valid key or argument: it ties with every number, so erasing it would erase them all.
+
+An argument of another type than the key is handled by these rules:
+
+- **The comparator has no `is_transparent`:** the argument is converted to the key type once, implicitly, and the converted key is used. A comparator that accepts other types itself needs the tag.
+- **Transparent comparator, lookup:** the argument is compared as it is. With the default `std::less<>`, `std::greater<>` and their `std::ranges` counterparts, signed and unsigned integers are compared by value. One query can match several keys; `equal_range()`, `count()` and `erase()` cover all of them.
+- **Transparent comparator, insertion:** a number is converted first when the key is a number. Any other argument is searched for as it is and converted only when inserted, so the converted key must belong at the same place.
 
 Comparing two containers ignores `Compare`: `operator==` and `operator<=>` use the stored elements' own `==` and `<=>`, falling back to `<`, as `std::map` and `std::set` do. Each is absent when a stored type lacks the operator it needs, so a comparator-only key leaves the containers neither equality- nor three-way-comparable.
 

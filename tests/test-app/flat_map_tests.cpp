@@ -7,10 +7,15 @@ RESTORE_COMPILER_WARNINGS
 #include "container/flat_map.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <compare>
 #include <concepts>
+#include <cstdint>
+#include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -28,7 +33,8 @@ namespace {
 		int value;
 		static inline int equality_calls = 0;
 
-		friend bool operator==(const counted_key& left, const counted_key& right)
+		// Never called unless a container compares keys by ==
+		[[maybe_unused]] friend bool operator==(const counted_key& left, const counted_key& right)
 		{
 			++equality_calls;
 			return left.value == right.value;
@@ -147,6 +153,40 @@ namespace {
 		}
 	};
 
+	// Coarser than std::string's ==
+	struct case_insensitive_less
+	{
+		bool operator()(const std::string& left, const std::string& right) const
+		{
+			return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
+				[](unsigned char l, unsigned char r) { return std::tolower(l) < std::tolower(r); });
+		}
+	};
+
+	struct converted_key
+	{
+		static inline int conversions = 0;
+
+		converted_key(int value): value(value) { ++conversions; }
+
+		int value;
+	};
+
+	struct converted_less
+	{
+		bool operator()(const converted_key& left, const converted_key& right) const { return left.value < right.value; }
+	};
+
+	// Orders whole pairs, and matches an int to every pair with that first member
+	struct first_member_less
+	{
+		using is_transparent = void;
+
+		bool operator()(const std::pair<int, int>& left, const std::pair<int, int>& right) const { return left < right; }
+		bool operator()(const std::pair<int, int>& left, int right) const { return left.first < right; }
+		bool operator()(int left, const std::pair<int, int>& right) const { return left < right.first; }
+	};
+
 	// Parameterized on the container so the call stays dependent: MSVC diagnoses a ref-qualifier mismatch on a
 	// concrete type eagerly, instead of letting the requires-expression report false
 	template <typename Container>
@@ -195,23 +235,264 @@ TEST_CASE("flat containers compare keys and mapped values", "[flat-map][flat-set
 	CHECK_FALSE((set == flat_set<int>{ 1, 3 }));
 }
 
-TEST_CASE("flat containers use equality after lower bound for duplicate detection", "[flat-map][flat-set]")
+TEST_CASE("flat containers detect duplicates through the comparator alone", "[flat-map][flat-set]")
 {
 	flat_map<counted_key, int, counted_less> map;
 	map.try_emplace(counted_key{ 1 }, 10);
 	counted_key::equality_calls = 0;
 	counted_less::calls = 0;
 	CHECK_FALSE(map.try_emplace(counted_key{ 1 }, 20).second);
-	CHECK(counted_key::equality_calls == 1);
-	CHECK(counted_less::calls == 1);
+	CHECK(counted_key::equality_calls == 0);
+	CHECK(counted_less::calls == 2);
 
 	flat_set<counted_key, counted_less> set;
 	set.insert(counted_key{ 1 });
 	counted_key::equality_calls = 0;
 	counted_less::calls = 0;
 	CHECK_FALSE(set.insert(counted_key{ 1 }).second);
-	CHECK(counted_key::equality_calls == 1);
-	CHECK(counted_less::calls == 1);
+	CHECK(counted_key::equality_calls == 0);
+	CHECK(counted_less::calls == 2);
+}
+
+TEST_CASE("flat containers treat keys tied by the comparator as duplicates even when they are not equal", "[flat-map][flat-set]")
+{
+	using entries = std::vector<std::pair<std::string, int>>;
+
+	SECTION("single insertion and lookup")
+	{
+		flat_map<std::string, int, case_insensitive_less> map;
+		CHECK(map.try_emplace("Key", 1).second);
+		CHECK_FALSE(map.try_emplace("KEY", 2).second);
+		CHECK_FALSE(map.insert_or_assign("key", 3).second);
+		CHECK((map.keys() == std::vector<std::string>{ "Key" }));
+		CHECK(map.at("kEY") == 3);
+		CHECK(map.contains("key"));
+		CHECK_FALSE(map.append_sorted_unique("KEY", 4));
+		CHECK(map.erase("KEY") == 1);
+		CHECK(map.empty());
+
+		flat_set<std::string, case_insensitive_less> set{ "b", "A", "B", "a" };
+		CHECK((set.keys() == std::vector<std::string>{ "A", "b" }));
+		CHECK_FALSE(set.insert("a").second);
+		CHECK_FALSE(set.append_sorted_unique("B"));
+		CHECK(set.contains("B"));
+	}
+
+	SECTION("batches and merges: existing entries win, then the first incoming one")
+	{
+		flat_map<std::string, int, case_insensitive_less> map{ { "b", 1 }, { "d", 2 } };
+		map.insert({ { "D", 3 }, { "c", 4 }, { "B", 5 }, { "C", 6 }, { "e", 7 }, { "E", 8 } });
+		CHECK((map.keys() == std::vector<std::string>{ "b", "c", "d", "e" }));
+		CHECK((map.values() == std::vector<int>{ 1, 4, 2, 7 }));
+
+		const entries sorted{ { "A", 9 }, { "a", 10 }, { "C", 11 } };
+		map.insert_sorted(sorted.begin(), sorted.end());
+		CHECK((map.keys() == std::vector<std::string>{ "A", "b", "c", "d", "e" }));
+		CHECK((map.values() == std::vector<int>{ 9, 1, 4, 2, 7 }));
+
+		flat_set<std::string, case_insensitive_less> set{ "b", "d" };
+		set.insert({ "D", "c", "B", "C", "e", "E" });
+		CHECK((set.keys() == std::vector<std::string>{ "b", "c", "d", "e" }));
+		set.merge(flat_set<std::string, case_insensitive_less>{ "A", "C" });
+		CHECK((set.keys() == std::vector<std::string>{ "A", "b", "c", "d", "e" }));
+	}
+}
+
+TEST_CASE("flat containers accept keys whose operator== does not compile", "[flat-map][flat-set]")
+{
+	// std::vector declares == for every element type, so a requires-expression reports it even here
+	using key = std::vector<ordered_only_key>;
+	const auto less = [](const key& left, const key& right) {
+		return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(), ordered_only_less{});
+	};
+
+	flat_map<key, int, decltype(less)> map(less);
+	CHECK(map.try_emplace(key{ { 2 } }, 20).second);
+	CHECK(map.try_emplace(key{ { 1 } }, 10).second);
+	CHECK_FALSE(map.try_emplace(key{ { 2 } }, 30).second);
+	CHECK(map.at(key{ { 1 } }) == 10);
+
+	const std::vector<key> keys{ { { 2 } }, { { 1 } }, { { 2 } } };
+	const flat_set<key, decltype(less)> set(keys.begin(), keys.end(), less);
+	CHECK(set.size() == 2);
+	CHECK(set.contains(key{ { 2 } }));
+}
+
+TEST_CASE("flat container lookups compare signed and unsigned integers by value", "[flat-map][flat-set]")
+{
+	enum unsigned_number : unsigned { five = 5 };
+
+	SECTION("negative keys, unsigned query")
+	{
+		const flat_map<int, int> map{ { -3, 1 }, { -2, 2 }, { -1, 3 }, { 5, 4 } };
+		CHECK(map.contains(size_t{ 5 }));
+		CHECK(map.contains(five));
+		CHECK(map.at(5u) == 4);
+		CHECK(map.find(size_t{ 5 }) == map.find(5));
+		CHECK(map.count(size_t{ 5 }) == 1);
+		CHECK_FALSE(map.contains(size_t{ 4 }));
+		CHECK_FALSE(map.contains(std::numeric_limits<unsigned>::max()));
+		CHECK(map.lower_bound(0u) == map.find(5));
+		CHECK(map.upper_bound(0u) == map.find(5));
+		CHECK(map.upper_bound(5u) == map.end());
+		CHECK((map.equal_range(5u).second - map.equal_range(5u).first) == 1);
+
+		flat_set<int> set{ -3, -2, -1, 5 };
+		CHECK(set.contains(size_t{ 5 }));
+		CHECK(set.lower_bound(0u) == set.find(5));
+		CHECK(set.upper_bound(5u) == set.end());
+		CHECK(set.erase(size_t{ 5 }) == 1);
+		CHECK_FALSE(set.contains(5));
+	}
+
+	SECTION("std::ranges::less")
+	{
+		const flat_set<int, std::ranges::less> set{ -3, -1, 5 };
+		CHECK(set.contains(size_t{ 5 }));
+		CHECK(set.lower_bound(0u) == set.find(5));
+	}
+
+	SECTION("unsigned keys, negative query")
+	{
+		const flat_set<unsigned> set{ 0u, 5u, std::numeric_limits<unsigned>::max() };
+		CHECK_FALSE(set.contains(-1));
+		CHECK(set.contains(5));
+		CHECK(set.lower_bound(-1) == set.begin());
+		CHECK(set.upper_bound(-1) == set.begin());
+	}
+
+	SECTION("descending order")
+	{
+		const flat_set<int, std::greater<>> set{ -3, -1, 5 };
+		CHECK(set.contains(size_t{ 5 }));
+		CHECK(set.lower_bound(0u) == set.find(-1));
+
+		const flat_set<int, std::ranges::greater> ranges_set{ -3, -1, 5 };
+		CHECK(ranges_set.contains(size_t{ 5 }));
+		CHECK(ranges_set.lower_bound(0u) == ranges_set.find(-1));
+	}
+
+	SECTION("a query that no key can equal is not converted to one that matches")
+	{
+		const flat_set<int> set{ 1, 2, 3, 5 };
+		CHECK_FALSE(set.contains(2.5));
+		CHECK(set.lower_bound(2.5) == set.find(3));
+		CHECK_FALSE(set.contains(int64_t{ 4294967301 })); // 2^32 + 5
+		CHECK_FALSE(set.contains(uint64_t{ 4294967301 }));
+	}
+}
+
+TEST_CASE("flat containers search for a new number's place by its converted value", "[flat-map][flat-set]")
+{
+	flat_map<int, int> map{ { -3, 1 }, { -2, 2 }, { -1, 3 }, { 5, 4 } };
+	CHECK_FALSE(map.try_emplace(5u, 99).second);
+	CHECK_FALSE(map.insert_or_assign(5u, 50).second);
+	CHECK(map.try_emplace(4u, 40).second);
+	CHECK((map.keys() == std::vector<int>{ -3, -2, -1, 4, 5 }));
+	CHECK((map.values() == std::vector<int>{ 1, 2, 3, 40, 50 }));
+	CHECK_FALSE(map.append_sorted_unique(5u, 60));
+	CHECK(map.append_sorted_unique(6u, 60));
+
+	// The conversion changes the value: -1 sorts before every key, the unsigned maximum it becomes sorts last
+	constexpr unsigned max = std::numeric_limits<unsigned>::max();
+	flat_set<unsigned> set{ 5u };
+	CHECK(set.append_sorted_unique(-1));
+	CHECK_FALSE(set.append_sorted_unique(-1));
+	CHECK_FALSE(set.insert(-1).second);
+	CHECK((set.keys() == std::vector<unsigned>{ 5u, max }));
+
+	flat_map<unsigned, int> unsigned_map{ { 5u, 50 } };
+	CHECK(unsigned_map.try_emplace(-1, 1).second);
+	CHECK_FALSE(unsigned_map.try_emplace(-1, 2).second);
+	CHECK((unsigned_map.keys() == std::vector<unsigned>{ 5u, max }));
+
+	// Checked at compile time: inserting a double into int keys makes MSVC warn about the narrowing
+	static_assert(FlatContainerInternal::ConvertedBeforeInsertion<int, std::less<>, double>);
+}
+
+TEST_CASE("flat containers leave a rejected argument of another type untouched", "[flat-map][flat-set]")
+{
+	// Not transparent, so the argument is converted before the search
+	using key = std::shared_ptr<const int>;
+	const auto original = std::make_shared<int>(1);
+	auto argument = original;
+
+	flat_map<key, int, std::less<key>> map;
+	map.try_emplace(original, 1);
+	CHECK_FALSE(map.try_emplace(std::move(argument), 2).second);
+	CHECK(argument == original);
+	CHECK_FALSE(map.append_sorted_unique(std::move(argument), 2));
+	CHECK(argument == original);
+
+	flat_set<key, std::less<key>> set;
+	set.insert(original);
+	CHECK_FALSE(set.insert(std::move(argument)).second);
+	CHECK(argument == original);
+	CHECK_FALSE(set.append_sorted_unique(std::move(argument)));
+	CHECK(argument == original);
+}
+
+TEST_CASE("flat containers convert an argument once for a comparator that is not transparent", "[flat-map][flat-set]")
+{
+	flat_map<converted_key, int, converted_less> map;
+	flat_set<converted_key, converted_less> set;
+	for (int value = 0; value < 100; ++value) {
+		map.try_emplace(value, value);
+		set.insert(value);
+	}
+	const auto& const_map = map;
+
+	const auto conversions = [](auto&& operation) {
+		converted_key::conversions = 0;
+		operation();
+		return converted_key::conversions;
+	};
+
+	CHECK(conversions([&] { CHECK(map.contains(42)); }) == 1);
+	CHECK(conversions([&] { CHECK(map.find(42)->second == 42); }) == 1);
+	CHECK(conversions([&] { CHECK(const_map.at(42) == 42); }) == 1);
+	CHECK(conversions([&] { CHECK(map.lower_bound(42) == map.begin() + 42); }) == 1);
+	CHECK(conversions([&] { CHECK(map.upper_bound(42) == map.begin() + 43); }) == 1);
+	CHECK(conversions([&] { CHECK(map.count(42) == 1); }) == 1);
+	CHECK(conversions([&] { CHECK_FALSE(map.try_emplace(42, 0).second); }) == 1);
+	CHECK(conversions([&] { CHECK(map.try_emplace(1000, 0).second); }) == 1);
+	CHECK(conversions([&] { CHECK(map.append_sorted_unique(1001, 0)); }) == 1);
+	CHECK(conversions([&] { CHECK(map.erase(42) == 1); }) == 1);
+
+	CHECK(conversions([&] { CHECK(set.contains(42)); }) == 1);
+	CHECK(conversions([&] { CHECK_FALSE(set.insert(42).second); }) == 1);
+	CHECK(conversions([&] { CHECK(set.insert(1000).second); }) == 1);
+	CHECK(conversions([&] { CHECK(set.append_sorted_unique(1001)); }) == 1);
+	CHECK(conversions([&] { CHECK(set.erase(42) == 1); }) == 1);
+}
+
+TEST_CASE("flat containers handle every key a transparent comparator matches", "[flat-map][flat-set]")
+{
+	using key = std::pair<int, int>;
+	flat_map<key, int, first_member_less> map{ { { 1, 1 }, 11 }, { { 1, 2 }, 12 }, { { 2, 1 }, 21 }, { { 4, 1 }, 41 } };
+	const auto& const_map = map;
+
+	CHECK(map.contains(1));
+	CHECK(map.find(1) == map.begin());
+	CHECK(map.count(1) == 2);
+	CHECK(map.count(2) == 1);
+	CHECK(map.count(3) == 0);
+	CHECK(map.equal_range(1).first == map.lower_bound(1));
+	CHECK(map.equal_range(1).second == map.upper_bound(1));
+	CHECK(const_map.equal_range(3).first == const_map.equal_range(3).second);
+	CHECK(const_map.equal_range(4).second == const_map.end());
+	CHECK(map.count(key{ 1, 2 }) == 1);
+
+	CHECK(map.erase(1) == 2);
+	CHECK(map.erase(3) == 0);
+	CHECK((map.keys() == std::vector<key>{ { 2, 1 }, { 4, 1 } }));
+	CHECK((map.values() == std::vector<int>{ 21, 41 }));
+
+	flat_set<key, first_member_less> set{ { 1, 1 }, { 1, 2 }, { 2, 1 } };
+	CHECK(set.count(1) == 2);
+	CHECK(set.equal_range(1).second == set.upper_bound(1));
+	CHECK(set.erase(1) == 2);
+	CHECK((set.keys() == std::vector<key>{ { 2, 1 } }));
 }
 
 TEST_CASE("flat_map supports heterogeneous lookup", "[flat-map]")

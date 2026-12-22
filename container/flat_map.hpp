@@ -21,30 +21,57 @@ namespace FlatContainerInternal {
 		{ left == right } -> std::convertible_to<bool>;
 	};
 
-	template <typename Left, typename Right, typename Compare>
-	[[nodiscard]] bool sorted_keys_equal(const Left& left, const Right& right, [[maybe_unused]] const Compare& compare)
+	template <typename Compare>
+	concept Transparent = requires { typename Compare::is_transparent; };
+
+	// Unscoped enumerations included: unary plus promotes them as it does the narrow integer types
+	template <typename T>
+	concept PromotesToInteger = (std::is_integral_v<T> || std::is_enum_v<T>) && requires(const T& value) { +value; };
+
+	template <typename T>
+	concept Number = std::is_floating_point_v<T> || PromotesToInteger<T>;
+
+	template <typename Left, typename Right>
+	[[nodiscard]] consteval bool signedness_differs()
 	{
-		if constexpr (EqualityComparable<Left, Right>)
-			return left == right;
+		if constexpr (PromotesToInteger<Left> && PromotesToInteger<Right>)
+			return std::is_signed_v<decltype(+std::declval<const Left&>())> != std::is_signed_v<decltype(+std::declval<const Right&>())>;
 		else
-			return !compare(left, right); // Sortedness already established !(right < left)
+			return false;
 	}
 
-	template <typename Left, typename Right, typename Compare>
-	[[nodiscard]] bool lower_bound_matches(const Left& stored_key, const Right& query, [[maybe_unused]] const Compare& compare)
+	template <typename T, typename... Types>
+	concept OneOf = (std::same_as<T, Types> || ...);
+
+	// The standard comparators convert a negative integer to a huge unsigned one when the other side is unsigned
+	template <typename Compare, typename Left, typename Right>
+	[[nodiscard]] bool ordered_before(const Compare& compare, const Left& left, const Right& right)
 	{
-		if constexpr (EqualityComparable<Left, Right>)
-			return stored_key == query;
+		if constexpr (OneOf<Compare, std::less<>, std::ranges::less> && signedness_differs<Left, Right>())
+			return std::cmp_less(+left, +right);
+		else if constexpr (OneOf<Compare, std::greater<>, std::ranges::greater> && signedness_differs<Left, Right>())
+			return std::cmp_greater(+left, +right);
 		else
-			return !compare(query, stored_key); // lower_bound already established !(stored_key < query)
+			return compare(left, right);
 	}
+
+	// What a lookup argument is searched as: a comparator that is not transparent takes keys only
+	// Bound as const search_type<...>&, so a Key, or a type derived from it, is not copied
+	template <typename Key, typename Compare, typename Query>
+	using search_type = std::conditional_t<Transparent<Compare>, Query, Key>;
+
+	// True for an argument that must become a Key before the search for its place, and not only when it is stored
+	// Numbers: the conversion may change the value, so the original can belong elsewhere than the stored key
+	// The pointer test is false for a Key and for a type derived from it: both are compared as they are
+	// Must be converted from const: an argument that is not inserted stays usable, even when it was passed as an rvalue
+	template <typename Key, typename Compare, typename KeyArgument, typename Argument = std::remove_cvref_t<KeyArgument>>
+	concept ConvertedBeforeInsertion = !std::convertible_to<const Argument*, const Key*>
+		&& (!Transparent<Compare> || (Number<Key> && Number<Argument>));
 
 	template <typename Key, typename Compare>
 	[[nodiscard]] bool sorted_and_unique(const std::vector<Key>& keys, const Compare& compare)
 	{
-		return std::is_sorted(keys.begin(), keys.end(), compare)
-			&& std::adjacent_find(keys.begin(), keys.end(),
-				[&](const Key& left, const Key& right) { return sorted_keys_equal(left, right, compare); }) == keys.end();
+		return std::adjacent_find(keys.begin(), keys.end(), [&](const Key& left, const Key& right) { return !compare(left, right); }) == keys.end();
 	}
 
 	template <typename T>
@@ -436,7 +463,11 @@ public:
 	[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
 
 	template <typename Query>
-	[[nodiscard]] size_type count(const Query& key) const { return contains(key) ? 1 : 0; }
+	[[nodiscard]] size_type count(const Query& key) const
+	{
+		const auto [first, last] = equal_range_indices(key);
+		return last - first;
+	}
 
 	template <typename Query>
 	[[nodiscard]] iterator lower_bound(const Query& key) { return iterator(this, lower_bound_index(key)); }
@@ -513,12 +544,17 @@ public:
 	std::pair<iterator, bool> try_emplace(KeyArgument&& key, MappedArguments&&... mapped_arguments)
 	{
 		assert_not_batching();
-		const auto [existing_index, insertion_index] = find_or_insertion_index(key);
-		if (existing_index != size())
-			return { iterator(this, existing_index), false };
+		if constexpr (FlatContainerInternal::ConvertedBeforeInsertion<Key, Compare, KeyArgument>) {
+			Key converted_key = std::as_const(key);
+			return try_emplace(std::move(converted_key), std::forward<MappedArguments>(mapped_arguments)...);
+		} else {
+			const auto [existing_index, insertion_index] = find_or_insertion_index(key);
+			if (existing_index != size())
+				return { iterator(this, existing_index), false };
 
-		insert_entry(insertion_index, std::forward<KeyArgument>(key), std::forward<MappedArguments>(mapped_arguments)...);
-		return { iterator(this, insertion_index), true };
+			insert_entry(insertion_index, std::forward<KeyArgument>(key), std::forward<MappedArguments>(mapped_arguments)...);
+			return { iterator(this, insertion_index), true };
+		}
 	}
 
 	template <typename KeyArgument, typename MappedArgument>
@@ -555,11 +591,9 @@ public:
 	template <typename Query>
 	size_type erase(const Query& key)
 	{
-		const auto position = find(key);
-		if (position == end())
-			return 0;
-		erase(position);
-		return 1;
+		const auto [first, last] = equal_range_indices(key);
+		erase(const_iterator(this, first), const_iterator(this, last));
+		return last - first;
 	}
 
 	// Compacts both vectors in a single pass: erasing one at a time relocates the tail once per removal
@@ -609,10 +643,15 @@ public:
 	[[nodiscard]] bool append_sorted_unique(KeyArgument&& key, MappedArgument&& value)
 	{
 		assert_not_batching();
-		if (!empty() && !_compare(_keys.back(), key))
-			return false;
-		insert_entry(size(), std::forward<KeyArgument>(key), std::forward<MappedArgument>(value));
-		return true;
+		if constexpr (FlatContainerInternal::ConvertedBeforeInsertion<Key, Compare, KeyArgument>) {
+			Key converted_key = std::as_const(key);
+			return append_sorted_unique(std::move(converted_key), std::forward<MappedArgument>(value));
+		} else {
+			if (!empty() && !_compare(_keys.back(), key))
+				return false;
+			insert_entry(size(), std::forward<KeyArgument>(key), std::forward<MappedArgument>(value));
+			return true;
+		}
 	}
 
 	// Ordered operations and iteration are invalid until the batch ends: only the prefix before it stays sorted
@@ -687,46 +726,60 @@ private:
 	}
 
 	template <typename Query>
-	[[nodiscard]] size_type lower_bound_index(const Query& key) const
+	using search_type = FlatContainerInternal::search_type<Key, Compare, Query>;
+
+	template <typename Query>
+	[[nodiscard]] size_type lower_bound_index(const Query& query) const
 	{
 		assert_not_batching();
-		return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key, _compare) - _keys.begin());
+		const search_type<Query>& key = query;
+		return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
+			[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
 	}
 
 	template <typename Query>
-	[[nodiscard]] size_type upper_bound_index(const Query& key) const
+	[[nodiscard]] size_type upper_bound_index(const Query& query) const
 	{
 		assert_not_batching();
+		const search_type<Query>& key = query;
 		return static_cast<size_type>(std::upper_bound(_keys.begin(), _keys.end(), key,
-			[this](const auto& query, const Key& stored_key) { return _compare(query, stored_key); }) - _keys.begin());
+			[this](const auto& searched_key, const Key& stored_key) { return FlatContainerInternal::ordered_before(_compare, searched_key, stored_key); }) - _keys.begin());
+	}
+
+	// Requires index to be at or after the key's lower bound, so only one direction is left to compare
+	template <typename SearchedKey>
+	[[nodiscard]] bool matches_at(size_type index, const SearchedKey& key) const
+	{
+		return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
 	}
 
 	template <typename Query>
-	[[nodiscard]] size_type find_index(const Query& key) const
+	[[nodiscard]] size_type find_index(const Query& query) const
 	{
+		const search_type<Query>& key = query;
 		const auto index = lower_bound_index(key);
-		if (index < size() && FlatContainerInternal::lower_bound_matches(_keys[index], key, _compare))
-			return index;
-		return size();
+		return matches_at(index, key) ? index : size();
 	}
 
 	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& key) const
+	[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& query) const
 	{
+		const search_type<Query>& key = query;
 		const auto index = lower_bound_index(key);
-		if (index < size() && FlatContainerInternal::lower_bound_matches(_keys[index], key, _compare))
-			return { index, index };
-		return { size(), index };
+		return { matches_at(index, key) ? index : size(), index };
 	}
 
-	// Keys are unique, so the range spans at most one entry and one binary search settles both ends
+	// A transparent comparator can match one query to several adjacent keys
+	// Linear in the number of matches: there is usually at most one, and a second binary search would cost more
 	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& key) const
+	[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
 	{
-		const auto index = lower_bound_index(key);
-		if (index < size() && FlatContainerInternal::lower_bound_matches(_keys[index], key, _compare))
-			return { index, index + 1 };
-		return { index, index };
+		const search_type<Query>& key = query;
+		const auto first = lower_bound_index(key);
+		auto last = first;
+		while (matches_at(last, key))
+			++last;
+		return { first, last };
 	}
 
 	// Never touches _batch_start: end_batch() owns that transition, including restoring it when this throws
@@ -809,7 +862,7 @@ private:
 			merged_values.emplace_back(std::move(_values[index]));
 		};
 		auto append_incoming = [&](size_type index) {
-			if (merged_keys.empty() || !FlatContainerInternal::sorted_keys_equal(merged_keys.back(), incoming_keys[index], _compare)) {
+			if (merged_keys.empty() || _compare(merged_keys.back(), incoming_keys[index])) {
 				merged_keys.emplace_back(std::move(incoming_keys[index]));
 				merged_values.emplace_back(std::move(incoming_values[index]));
 			}
@@ -818,25 +871,13 @@ private:
 		auto existing_index = size_type{ 0 };
 		auto incoming_index = size_type{ 0 };
 		while (existing_index < size() && incoming_index < incoming_keys.size()) {
-			if constexpr (FlatContainerInternal::EqualityComparable<Key, Key>) {
-				if (_keys[existing_index] == incoming_keys[incoming_index]) {
-					append_existing(existing_index++);
-					++incoming_index;
-				} else if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
-					append_existing(existing_index++);
-				} else {
-					assert(_compare(incoming_keys[incoming_index], _keys[existing_index]));
-					append_incoming(incoming_index++);
-				}
+			if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
+				append_existing(existing_index++);
+			} else if (_compare(incoming_keys[incoming_index], _keys[existing_index])) {
+				append_incoming(incoming_index++);
 			} else {
-				if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
-					append_existing(existing_index++);
-				} else if (_compare(incoming_keys[incoming_index], _keys[existing_index])) {
-					append_incoming(incoming_index++);
-				} else {
-					append_existing(existing_index++);
-					++incoming_index;
-				}
+				append_existing(existing_index++);
+				++incoming_index;
 			}
 		}
 		while (existing_index < size())
@@ -854,7 +895,7 @@ private:
 		assert(keys.size() == values.size());
 		auto unique_size = from;
 		for (size_type index = from; index < keys.size(); ++index) {
-			if (unique_size != from && FlatContainerInternal::sorted_keys_equal(keys[unique_size - 1], keys[index], _compare))
+			if (unique_size != from && !_compare(keys[unique_size - 1], keys[index]))
 				continue;
 			if (unique_size != index) {
 				keys[unique_size] = std::move(keys[index]);
@@ -866,20 +907,10 @@ private:
 		values.erase(values.begin() + static_cast<difference_type>(unique_size), values.end());
 	}
 
-	// Ties break on the original index: deduplication then keeps the earliest of equivalent appended keys
+	// Stable: deduplication then keeps the earliest of several equivalent appended keys
 	void sort_indices_by_key(std::vector<size_type>& indices) const
 	{
-		std::sort(indices.begin(), indices.end(), [this](size_type left, size_type right) {
-			if constexpr (FlatContainerInternal::EqualityComparable<Key, Key>) {
-				return _keys[left] == _keys[right] ? left < right : _compare(_keys[left], _keys[right]);
-			} else {
-				if (_compare(_keys[left], _keys[right]))
-					return true;
-				if (_compare(_keys[right], _keys[left]))
-					return false;
-				return left < right;
-			}
-		});
+		std::stable_sort(indices.begin(), indices.end(), [this](size_type left, size_type right) { return _compare(_keys[left], _keys[right]); });
 	}
 
 	// Sorts and deduplicates [from, size()) in place, leaving anything before it untouched
@@ -1074,7 +1105,11 @@ public:
 	[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
 
 	template <typename Query>
-	[[nodiscard]] size_type count(const Query& key) const { return contains(key) ? 1 : 0; }
+	[[nodiscard]] size_type count(const Query& key) const
+	{
+		const auto [first, last] = equal_range_indices(key);
+		return last - first;
+	}
 
 	template <typename Query>
 	[[nodiscard]] const_iterator lower_bound(const Query& key) const { return _keys.begin() + static_cast<difference_type>(lower_bound_index(key)); }
@@ -1093,12 +1128,17 @@ public:
 	std::pair<const_iterator, bool> insert(KeyArgument&& key)
 	{
 		assert_not_batching();
-		const auto [existing_index, insertion_index] = find_or_insertion_index(key);
-		if (existing_index != size())
-			return { _keys.begin() + static_cast<difference_type>(existing_index), false };
+		if constexpr (FlatContainerInternal::ConvertedBeforeInsertion<Key, Compare, KeyArgument>) {
+			Key converted_key = std::as_const(key);
+			return insert(std::move(converted_key));
+		} else {
+			const auto [existing_index, insertion_index] = find_or_insertion_index(key);
+			if (existing_index != size())
+				return { _keys.begin() + static_cast<difference_type>(existing_index), false };
 
-		const auto iterator = _keys.insert(_keys.begin() + static_cast<difference_type>(insertion_index), std::forward<KeyArgument>(key));
-		return { iterator, true };
+			const auto iterator = _keys.insert(_keys.begin() + static_cast<difference_type>(insertion_index), std::forward<KeyArgument>(key));
+			return { iterator, true };
+		}
 	}
 
 	// Accepts any order: insert_sorted() is the cheaper path for an already-ordered range
@@ -1136,11 +1176,10 @@ public:
 	template <typename Query>
 	size_type erase(const Query& key)
 	{
-		const auto position = find(key);
-		if (position == end())
-			return 0;
-		erase(position);
-		return 1;
+		const auto [first, last] = equal_range(key);
+		const auto erased_count = static_cast<size_type>(last - first);
+		erase(first, last);
+		return erased_count;
 	}
 
 	// Compacts the vector in a single pass: erasing one at a time relocates the tail once per removal
@@ -1177,10 +1216,15 @@ public:
 	[[nodiscard]] bool append_sorted_unique(KeyArgument&& key)
 	{
 		assert_not_batching();
-		if (!empty() && !_compare(_keys.back(), key))
-			return false;
-		_keys.emplace_back(std::forward<KeyArgument>(key));
-		return true;
+		if constexpr (FlatContainerInternal::ConvertedBeforeInsertion<Key, Compare, KeyArgument>) {
+			Key converted_key = std::as_const(key);
+			return append_sorted_unique(std::move(converted_key));
+		} else {
+			if (!empty() && !_compare(_keys.back(), key))
+				return false;
+			_keys.emplace_back(std::forward<KeyArgument>(key));
+			return true;
+		}
 	}
 
 	// Ordered operations and iteration are invalid until the batch ends: only the prefix before it stays sorted
@@ -1233,53 +1277,67 @@ private:
 	void assert_not_batching() const { assert(!batch_open()); }
 
 	template <typename Query>
-	[[nodiscard]] size_type lower_bound_index(const Query& key) const
+	using search_type = FlatContainerInternal::search_type<Key, Compare, Query>;
+
+	template <typename Query>
+	[[nodiscard]] size_type lower_bound_index(const Query& query) const
 	{
 		assert_not_batching();
-		return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key, _compare) - _keys.begin());
+		const search_type<Query>& key = query;
+		return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
+			[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
 	}
 
 	template <typename Query>
-	[[nodiscard]] size_type upper_bound_index(const Query& key) const
+	[[nodiscard]] size_type upper_bound_index(const Query& query) const
 	{
 		assert_not_batching();
+		const search_type<Query>& key = query;
 		return static_cast<size_type>(std::upper_bound(_keys.begin(), _keys.end(), key,
-			[this](const auto& query, const Key& stored_key) { return _compare(query, stored_key); }) - _keys.begin());
+			[this](const auto& searched_key, const Key& stored_key) { return FlatContainerInternal::ordered_before(_compare, searched_key, stored_key); }) - _keys.begin());
+	}
+
+	// Requires index to be at or after the key's lower bound, so only one direction is left to compare
+	template <typename SearchedKey>
+	[[nodiscard]] bool matches_at(size_type index, const SearchedKey& key) const
+	{
+		return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
 	}
 
 	template <typename Query>
-	[[nodiscard]] size_type find_index(const Query& key) const
+	[[nodiscard]] size_type find_index(const Query& query) const
 	{
+		const search_type<Query>& key = query;
 		const auto index = lower_bound_index(key);
-		if (index < size() && FlatContainerInternal::lower_bound_matches(_keys[index], key, _compare))
-			return index;
-		return size();
+		return matches_at(index, key) ? index : size();
 	}
 
 	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& key) const
+	[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& query) const
 	{
+		const search_type<Query>& key = query;
 		const auto index = lower_bound_index(key);
-		if (index < size() && FlatContainerInternal::lower_bound_matches(_keys[index], key, _compare))
-			return { index, index };
-		return { size(), index };
+		return { matches_at(index, key) ? index : size(), index };
 	}
 
-	// Keys are unique, so the range spans at most one entry and one binary search settles both ends
+	// A transparent comparator can match one query to several adjacent keys
+	// Linear in the number of matches: there is usually at most one, and a second binary search would cost more
 	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& key) const
+	[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
 	{
-		const auto index = lower_bound_index(key);
-		if (index < size() && FlatContainerInternal::lower_bound_matches(_keys[index], key, _compare))
-			return { index, index + 1 };
-		return { index, index };
+		const search_type<Query>& key = query;
+		const auto first = lower_bound_index(key);
+		auto last = first;
+		while (matches_at(last, key))
+			++last;
+		return { first, last };
 	}
 
 	// Keeps the first of each group of equivalent keys, considering only [from, size())
 	void deduplicate_sorted(std::vector<Key>& keys, size_type from = 0) const
 	{
 		keys.erase(std::unique(keys.begin() + static_cast<difference_type>(from), keys.end(),
-			[this](const Key& left, const Key& right) { return FlatContainerInternal::sorted_keys_equal(left, right, _compare); }), keys.end());
+			[this](const Key& left, const Key& right) { return !_compare(left, right); }), keys.end());
 	}
 
 	// Never touches _batch_start: end_batch() owns that transition, including restoring it when this throws
@@ -1325,32 +1383,20 @@ private:
 		merged_keys.reserve(size() + incoming_keys.size());
 
 		auto append_incoming = [&](size_type index) {
-			if (merged_keys.empty() || !FlatContainerInternal::sorted_keys_equal(merged_keys.back(), incoming_keys[index], _compare))
+			if (merged_keys.empty() || _compare(merged_keys.back(), incoming_keys[index]))
 				merged_keys.emplace_back(std::move(incoming_keys[index]));
 		};
 
 		auto existing_index = size_type{ 0 };
 		auto incoming_index = size_type{ 0 };
 		while (existing_index < size() && incoming_index < incoming_keys.size()) {
-			if constexpr (FlatContainerInternal::EqualityComparable<Key, Key>) {
-				if (_keys[existing_index] == incoming_keys[incoming_index]) {
-					merged_keys.emplace_back(std::move(_keys[existing_index++]));
-					++incoming_index;
-				} else if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
-					merged_keys.emplace_back(std::move(_keys[existing_index++]));
-				} else {
-					assert(_compare(incoming_keys[incoming_index], _keys[existing_index]));
-					append_incoming(incoming_index++);
-				}
+			if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
+				merged_keys.emplace_back(std::move(_keys[existing_index++]));
+			} else if (_compare(incoming_keys[incoming_index], _keys[existing_index])) {
+				append_incoming(incoming_index++);
 			} else {
-				if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
-					merged_keys.emplace_back(std::move(_keys[existing_index++]));
-				} else if (_compare(incoming_keys[incoming_index], _keys[existing_index])) {
-					append_incoming(incoming_index++);
-				} else {
-					merged_keys.emplace_back(std::move(_keys[existing_index++]));
-					++incoming_index;
-				}
+				merged_keys.emplace_back(std::move(_keys[existing_index++]));
+				++incoming_index;
 			}
 		}
 		while (existing_index < size())
