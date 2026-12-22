@@ -290,7 +290,25 @@ void benchmarkFifoFront()
 }
 
 template <typename Container>
-void benchmarkTraversal()
+[[nodiscard]] uint64_t sumByIterating(const Container& container)
+{
+	uint64_t sum = 0;
+	for (const auto& item : container)
+		sum += valueOf(item);
+
+	return sum;
+}
+
+template <typename Container>
+[[nodiscard]] uint64_t sumByForEach(const Container& container)
+{
+	uint64_t sum = 0;
+	container.for_each([&sum](const auto& item) { sum += valueOf(item); });
+	return sum;
+}
+
+template <typename Container, auto sumOf>
+void benchmarkSum()
 {
 	for (const size_t elementCount : elementCounts)
 	{
@@ -299,21 +317,15 @@ void benchmarkTraversal()
 			Container container;
 			fill(container, elementCount);
 
-			meter.measure([&container] {
-				uint64_t sum = 0;
-				for (const auto& item : container)
-					sum += valueOf(item);
-
-				return sum;
-			});
+			meter.measure([&container] { return sumOf(container); });
 		};
 	}
 }
 
 // The label is the size before three quarters of the elements are removed at random: chunked_deque steps over the gaps,
 // the others close them.
-template <typename Container>
-void benchmarkSparseTraversal()
+template <typename Container, auto sumOf>
+void benchmarkSparseSum()
 {
 	for (const size_t elementCount : elementCounts)
 	{
@@ -324,16 +336,15 @@ void benchmarkSparseTraversal()
 			std::mt19937 rng{ 20260829u };
 			removeIf(container, [&rng](const auto&) { return rng() % 4 != 0; });
 
-			meter.measure([&container] {
-				uint64_t sum = 0;
-				for (const auto& item : container)
-					sum += valueOf(item);
-
-				return sum;
-			});
+			meter.measure([&container] { return sumOf(container); });
 		};
 	}
 }
+
+template <typename Container> void benchmarkTraversal() { benchmarkSum<Container, sumByIterating<Container>>(); }
+template <typename Container> void benchmarkForEach() { benchmarkSum<Container, sumByForEach<Container>>(); }
+template <typename Container> void benchmarkSparseTraversal() { benchmarkSparseSum<Container, sumByIterating<Container>>(); }
+template <typename Container> void benchmarkSparseForEach() { benchmarkSparseSum<Container, sumByForEach<Container>>(); }
 
 // A queue filled in one burst and drained in another. The container outlives the runs, so a fill reuses what the drain left allocated.
 template <typename Container>
@@ -578,6 +589,17 @@ TEST_CASE("Benchmark - traversal from begin to end", "[!benchmark]")
 TEST_CASE("Benchmark - traversal with gaps", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkSparseTraversal);
+}
+
+// chunked_deque alone: the other containers have no for_each, compare with their rows of the two cases above
+TEST_CASE("Benchmark - for_each", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkForEach);
+}
+
+TEST_CASE("Benchmark - for_each with gaps", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkSparseForEach);
 }
 
 TEST_CASE("Benchmark - copy construction", "[!benchmark]")

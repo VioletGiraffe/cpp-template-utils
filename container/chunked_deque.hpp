@@ -4,7 +4,7 @@
 #include "../compiler/compiler_warnings_control.h"
 
 #if defined _MSC_VER
-#include <intrin.h> // _BitScanForward64, _BitScanReverse64
+#include <intrin.h> // _tzcnt_u64, _BitScanForward64, _BitScanReverse64
 #endif
 
 #include <assert.h>
@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iterator>
 #include <new>
+#include <string.h>
 #include <type_traits>
 #include <utility>
 
@@ -77,7 +78,9 @@ private:
 		alignas(T) std::byte storage[BlockSize * sizeof(T)];
 
 		[[nodiscard]] FORCE_INLINE void* address(size_t slot) noexcept { return storage + slot * sizeof(T); }
-		[[nodiscard]] FORCE_INLINE T& at(size_t slot) noexcept { return *std::launder(reinterpret_cast<T*>(address(slot))); }
+		[[nodiscard]] FORCE_INLINE T* pointerTo(size_t slot) noexcept { return std::launder(reinterpret_cast<T*>(address(slot))); }
+		[[nodiscard]] FORCE_INLINE const T* pointerTo(size_t slot) const noexcept { return const_cast<Block&>(*this).pointerTo(slot); }
+		[[nodiscard]] FORCE_INLINE T& at(size_t slot) noexcept { return *pointerTo(slot); }
 		[[nodiscard]] FORCE_INLINE const T& at(size_t slot) const noexcept { return const_cast<Block&>(*this).at(slot); }
 	};
 
@@ -96,9 +99,13 @@ private:
 	[[nodiscard]] static FORCE_INLINE size_t lowestSlot(uint64_t mask) noexcept
 	{
 		assert(mask != 0);
-#if defined __GNUC__
+#if defined __GNUC__ || defined __clang__ // clang-cl does not define __GNUC__
 		return static_cast<size_t>(__builtin_ctzll(mask));
-#elif defined _M_X64 || defined _M_ARM64
+#elif defined _M_X64
+		// Not _BitScanForward64: bsf also waits for the old value of its output register, which made for_each over gaps up to 3.6x slower.
+		// Needs no CPU check: without BMI the instruction executes as bsf, with the same result for a non-zero mask.
+		return static_cast<size_t>(_tzcnt_u64(mask));
+#elif defined _M_ARM64
 		unsigned long slot;
 		_BitScanForward64(&slot, mask);
 		return slot;
@@ -110,7 +117,7 @@ private:
 	[[nodiscard]] static FORCE_INLINE size_t highestSlot(uint64_t mask) noexcept
 	{
 		assert(mask != 0);
-#if defined __GNUC__
+#if defined __GNUC__ || defined __clang__ // clang-cl does not define __GNUC__
 		return 63 - static_cast<size_t>(__builtin_clzll(mask));
 #elif defined _M_X64 || defined _M_ARM64
 		unsigned long slot;
@@ -121,10 +128,22 @@ private:
 #endif
 	}
 
+	// The mask without its lowest run of adjacent live slots: the addition carries through that run and out of its top.
+	// Zero when the live slots have no gap between them.
+	[[nodiscard]] static FORCE_INLINE uint64_t withoutLowestRun(uint64_t mask) noexcept
+	{
+		assert(mask != 0);
+		return mask & (mask + bitOf(lowestSlot(mask)));
+	}
+
 	// The slot of the index-th live element of a block, counting up from the lowest.
 	[[nodiscard]] static FORCE_INLINE size_t nthSlot(uint64_t mask, size_t index) noexcept
 	{
 		assert(index < static_cast<size_t>(std::popcount(mask)));
+		// No gap below the element: its slot follows from the index. The shift drops the bits past the index-th slot of the run.
+		if (const size_t lowest = lowestSlot(mask); (~(mask >> lowest) << (63 - index)) == 0)
+			return lowest + index;
+
 		// Skips the lower 32 slots when the index lies above them: one popcount halves the clearing loop on average
 		if (const size_t lowerHalfCount = static_cast<size_t>(std::popcount(mask & 0xFFFF'FFFFu)); index >= lowerHalfCount)
 		{
@@ -265,8 +284,22 @@ public:
 	chunked_deque(const chunked_deque& other) requires std::is_copy_constructible_v<T> :
 		chunked_deque{}
 	{
-		for (const T& item : other)
-			push_back(item);
+		reserveMapCapacity((other._size + BlockSize - 1) / BlockSize);
+		for (size_t ordinal = 0; ordinal < other._blockCount; ++ordinal)
+		{
+			const Block& block = other.blockAt(ordinal);
+			if constexpr (std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T>)
+			{
+				if (block.mask != 0 && withoutLowestRun(block.mask) == 0)
+				{
+					const size_t lowest = lowestSlot(block.mask);
+					appendTrivialCopies(block.pointerTo(lowest), highestSlot(block.mask) + 1 - lowest);
+					continue;
+				}
+			}
+
+			forEachInBlock(block, [this](const T& item) { push_back(item); });
+		}
 	}
 
 	chunked_deque(chunked_deque&& other) noexcept
@@ -382,6 +415,23 @@ public:
 	{
 		const auto [block, slot] = positionAtOrEnd(index);
 		return { this, block, slot };
+	}
+
+	// Calls func with every element in order. Faster than iterating, above all for small elements: a stretch without gaps is a plain
+	// loop over adjacent elements.
+	// func must not add or remove elements.
+	template <typename Func>
+	void for_each(Func func)
+	{
+		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
+			forEachInBlock(blockAt(ordinal), func);
+	}
+
+	template <typename Func>
+	void for_each(Func func) const
+	{
+		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
+			forEachInBlock(blockAt(ordinal), func);
 	}
 
 	template <typename... Args>
@@ -554,9 +604,7 @@ public:
 		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
 		{
 			Block& block = blockAt(ordinal);
-			for (uint64_t rest = block.mask; rest != 0; rest &= rest - 1)
-				block.at(lowestSlot(rest)).~T();
-
+			forEachInBlock(block, []([[maybe_unused]] T& item) { item.~T(); });
 			block.mask = 0;
 		}
 
@@ -608,6 +656,17 @@ private:
 			for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
 			{
 				const uint64_t mask = blockAt(ordinal).mask;
+				// Not redundant with the count below: x86 Clang without -mpopcnt computes a popcount with a dozen instructions, and a
+				// full block needs no search for the slot
+				if (mask == slotsMask)
+				{
+					if (index < BlockSize)
+						return { ordinal, index };
+
+					index -= BlockSize;
+					continue;
+				}
+
 				const size_t liveCount = static_cast<size_t>(std::popcount(mask));
 				if (index < liveCount)
 					return { ordinal, nthSlot(mask, index) };
@@ -621,6 +680,15 @@ private:
 			for (size_t ordinal = _blockCount; ordinal > 0; --ordinal)
 			{
 				const uint64_t mask = blockAt(ordinal - 1).mask;
+				if (mask == slotsMask)
+				{
+					if (indexFromBack < BlockSize)
+						return { ordinal - 1, BlockSize - 1 - indexFromBack };
+
+					indexFromBack -= BlockSize;
+					continue;
+				}
+
 				const size_t liveCount = static_cast<size_t>(std::popcount(mask));
 				if (indexFromBack < liveCount)
 					return { ordinal - 1, nthSlot(mask, liveCount - 1 - indexFromBack) };
@@ -641,6 +709,53 @@ private:
 	{
 		const auto [block, slot] = backPosition();
 		return { this, block, slot };
+	}
+
+	// BlockType: Block or const Block
+	template <typename BlockType, typename Func>
+	static FORCE_INLINE void forEachInBlock(BlockType& block, Func&& func)
+	{
+		const uint64_t mask = block.mask;
+		if (mask == 0)
+			return;
+
+		if (withoutLowestRun(mask) == 0)
+		{
+			auto* item = block.pointerTo(lowestSlot(mask));
+			for (auto* const end = block.pointerTo(highestSlot(mask)) + 1; item != end; ++item)
+				func(*item);
+
+			return;
+		}
+
+		for (uint64_t rest = mask; rest != 0;)
+		{
+			const size_t slot = lowestSlot(rest);
+			rest &= rest - 1; // Before the call, not after it: up to 3x faster under MSVC, depending on the element type
+			func(block.at(slot));
+		}
+	}
+
+	// push_back of count adjacent elements. Requires a non-empty last block, if any, and reserved map slots for the new blocks.
+	void appendTrivialCopies(const T* items, size_t count)
+	{
+		while (count != 0)
+		{
+			size_t slot = _blockCount != 0 ? highestSlot(blockAt(_blockCount - 1).mask) + 1 : BlockSize;
+			if (slot == BlockSize)
+			{
+				linkBlockAtBack(acquireBlock());
+				slot = 0;
+			}
+
+			Block& block = blockAt(_blockCount - 1);
+			const size_t copiedCount = count < BlockSize - slot ? count : BlockSize - slot;
+			memcpy(block.address(slot), items, copiedCount * sizeof(T));
+			block.mask |= (slotsMask >> (BlockSize - copiedCount)) << slot;
+			_size += copiedCount;
+			items += copiedCount;
+			count -= copiedCount;
+		}
 	}
 
 	template <typename... Args>

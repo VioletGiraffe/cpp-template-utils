@@ -16,6 +16,7 @@ RESTORE_COMPILER_WARNINGS
 #include <random>
 #include <ranges>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 // The default block size is otherwise never instantiated: every test names one explicitly.
@@ -859,6 +860,94 @@ TEST_CASE("chunked_deque - nth", "[chunked_deque]")
 	}
 }
 
+TEST_CASE("chunked_deque - lookup in a block whose live slots start and end anywhere", "[chunked_deque]")
+{
+	const auto checkEveryIndex = [](const auto& deque) {
+		std::vector<int> indexed;
+		for (size_t i = 0; i < deque.size(); ++i)
+			indexed.push_back(deque[i]);
+
+		REQUIRE(indexed == contents(deque));
+	};
+
+	const auto checkEveryRun = [&checkEveryIndex]<size_t BlockSize>(std::integral_constant<size_t, BlockSize>) {
+		for (size_t first = 0; first < BlockSize; ++first)
+		{
+			for (size_t pastLast = first + 1; pastLast <= BlockSize; ++pastLast)
+			{
+				chunked_deque<int, BlockSize> deque;
+				for (size_t slot = 0; slot < BlockSize; ++slot)
+					deque.push_back(static_cast<int>(slot));
+
+				deque.remove_if([first, pastLast](int slot) { return static_cast<size_t>(slot) < first || static_cast<size_t>(slot) >= pastLast; });
+				checkEveryIndex(deque);
+
+				// A gap inside the run: the elements below it and above it are found differently
+				if (deque.size() > 2)
+				{
+					deque.erase(iteratorAt(deque, deque.size() / 2));
+					checkEveryIndex(deque);
+				}
+			}
+		}
+	};
+
+	checkEveryRun(std::integral_constant<size_t, 5>{});
+	checkEveryRun(std::integral_constant<size_t, 64>{});
+}
+
+TEST_CASE("chunked_deque - for_each", "[chunked_deque]")
+{
+	const auto visited = [](const auto& deque) {
+		std::vector<int> values;
+		deque.for_each([&values](const auto& item) { values.push_back(static_cast<int>(item)); });
+		return values;
+	};
+
+	SECTION("an empty container")
+	{
+		chunked_deque<int, 4> deque;
+		CHECK(visited(deque).empty());
+		deque.push_back(1);
+		deque.pop_back();
+		CHECK(visited(deque).empty());
+	}
+
+	SECTION("visits full blocks, gaps and emptied blocks in order")
+	{
+		chunked_deque<int, 4> deque;
+		for (int value = 0; value < 24; ++value)
+			deque.push_back(value);
+
+		deque.push_front(-1);
+		CHECK(visited(deque) == contents(deque));
+
+		// Empties a block, leaves one with a gap and one with its first slot free
+		deque.remove_if([](int value) { return (value >= 4 && value < 8) || value == 9 || value == 12; });
+		CHECK(visited(deque) == contents(deque));
+	}
+
+	SECTION("64-slot blocks")
+	{
+		chunked_deque<int> deque;
+		for (int value = 0; value < 200; ++value)
+			deque.push_back(value);
+
+		CHECK(visited(deque) == contents(deque));
+		deque.remove_if([](int value) { return value >= 64 && value % 3 == 0; });
+		CHECK(visited(deque) == contents(deque));
+	}
+
+	SECTION("elements are writable through a non-const container")
+	{
+		chunked_deque<int, 4> deque;
+		fillBack(deque, { 1, 2, 3, 4, 5, 6 });
+		eraseValue(deque, 2);
+		deque.for_each([](int& item) { item *= 10; });
+		CHECK(contents(deque) == std::vector<int>{ 10, 30, 40, 50, 60 });
+	}
+}
+
 TEST_CASE("chunked_deque - block size edges", "[chunked_deque]")
 {
 	SECTION("One slot per block")
@@ -1052,6 +1141,58 @@ TEST_CASE("chunked_deque - copy / move / swap", "[chunked_deque]")
 		CHECK(contents(copy) == contents(source));
 		copy.push_back(6);
 		CHECK(source.size() == 5); // Independent storage
+	}
+
+	SECTION("A copy has no gaps, whatever the source has")
+	{
+		// int is copied by blocks, tracked one by one
+		const auto check = []<typename T>(std::type_identity<T>) {
+			chunked_deque<T, 4> gappy;
+			for (int value = 0; value < 30; ++value)
+				gappy.push_back(T{ value });
+
+			gappy.push_front(T{ -1 }); // Takes the last slot of a new block: the full blocks after it straddle two blocks of the copy
+
+			// Leaves an empty block, a block with a gap, one with its first two slots free, and full blocks around them
+			gappy.remove_if([](const T& item) {
+				const int value = static_cast<int>(item);
+				return (value >= 8 && value < 12) || value == 13 || value == 20 || value == 21;
+			});
+
+			chunked_deque<T, 4> copy{ gappy };
+			REQUIRE(copy.size() == gappy.size());
+			CHECK(contents(copy) == contents(gappy));
+			CHECK(contentsReversed(copy) == contentsReversed(gappy));
+			CHECK(copy.allocated_block_count() == (gappy.size() + 3) / 4);
+
+			copy.push_back(T{ 100 });
+			copy.push_front(T{ -100 });
+			CHECK(copy.size() == gappy.size() + 2);
+			CHECK(static_cast<int>(copy.back()) == 100);
+			CHECK(static_cast<int>(copy.front()) == -100);
+		};
+
+		check(std::type_identity<int>{});
+		check(std::type_identity<tracked>{});
+	}
+
+	SECTION("A copy of full 64-slot blocks")
+	{
+		chunked_deque<int> full;
+		for (int value = 0; value < 200; ++value)
+			full.push_back(value);
+
+		const chunked_deque<int> copy{ full };
+		CHECK(contents(copy) == contents(full));
+		CHECK(copy.allocated_block_count() == 4);
+	}
+
+	SECTION("A copy of an empty container allocates nothing")
+	{
+		source.clear();
+		const chunked_deque<int, 3> copy{ source };
+		CHECK(copy.empty());
+		CHECK(copy.allocated_block_count() == 0);
 	}
 
 	SECTION("Copy assignment")
