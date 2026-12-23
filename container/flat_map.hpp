@@ -43,6 +43,10 @@ namespace FlatContainerInternal {
 			return false;
 	}
 
+	// Weaker than std::input_iterator on purpose: a flat_map iterator over move-only values does not satisfy that
+	template <typename T>
+	concept Iterator = requires(T iterator) { *iterator; ++iterator; };
+
 	template <typename T, typename... Types>
 	concept OneOf = (std::same_as<T, Types> || ...);
 
@@ -90,7 +94,7 @@ namespace FlatContainerInternal {
 		const auto capacity = vector.capacity();
 		if (required <= capacity)
 			return capacity;
-		return std::max(required, std::min(capacity + capacity / 2, vector.max_size()));
+		return (std::max)(required, (std::min)(capacity + capacity / 2, vector.max_size()));
 	}
 
 	template <typename Key, typename Compare>
@@ -296,7 +300,9 @@ private:
 		friend class flat_map;
 		template <bool> friend class basic_iterator;
 
-		basic_iterator(container_type* container, size_type index) noexcept: _container(container), _index(index) {}
+		// A template, so that a literal 0 is not taken for a pointer: in erase({ 0, 1 }), the braces are a key
+		template <std::convertible_to<container_type*> Container>
+		basic_iterator(Container container, size_type index) noexcept: _container(container), _index(index) {}
 
 		void assert_dereferenceable() const
 		{
@@ -358,7 +364,7 @@ public:
 
 	explicit flat_map(Compare compare): _compare(std::move(compare)) {}
 
-	template <typename InputIterator>
+	template <FlatContainerInternal::Iterator InputIterator>
 	flat_map(InputIterator first, InputIterator last, Compare compare = {}): _compare(std::move(compare)) { insert(first, last); }
 
 	flat_map(std::initializer_list<value_type> values, Compare compare = {}): _compare(std::move(compare)) { insert(values); }
@@ -404,7 +410,7 @@ public:
 		using result_type = std::common_comparison_category_t<
 			FlatContainerInternal::synth_three_way_result<Key>, FlatContainerInternal::synth_three_way_result<Mapped>>;
 
-		const auto common_size = std::min(left.size(), right.size());
+		const auto common_size = (std::min)(left.size(), right.size());
 		for (size_type index = 0; index < common_size; ++index) {
 			if (const auto keys = FlatContainerInternal::synth_three_way(left._keys[index], right._keys[index]); keys != 0)
 				return static_cast<result_type>(keys);
@@ -516,57 +522,57 @@ public:
 
 	friend void swap(flat_map& left, flat_map& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] iterator find(const Query& key)
 	{
 		const auto index = find_index(key);
 		return iterator(this, index);
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_iterator find(const Query& key) const
 	{
 		const auto index = find_index(key);
 		return const_iterator(this, index);
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] size_type count(const Query& key) const
 	{
 		const auto [first, last] = equal_range_indices(key);
 		return last - first;
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] iterator lower_bound(const Query& key) { return iterator(this, lower_bound_index(key)); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_iterator lower_bound(const Query& key) const { return const_iterator(this, lower_bound_index(key)); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] iterator upper_bound(const Query& key) { return iterator(this, upper_bound_index(key)); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_iterator upper_bound(const Query& key) const { return const_iterator(this, upper_bound_index(key)); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] std::pair<iterator, iterator> equal_range(const Query& key)
 	{
 		const auto [first, last] = equal_range_indices(key);
 		return { iterator(this, first), iterator(this, last) };
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] std::pair<const_iterator, const_iterator> equal_range(const Query& key) const
 	{
 		const auto [first, last] = equal_range_indices(key);
 		return { const_iterator(this, first), const_iterator(this, last) };
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] mapped_reference at(const Query& key)
 	{
 		const auto index = find_index(key);
@@ -575,7 +581,7 @@ public:
 		return _values[index];
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_mapped_reference at(const Query& key) const
 	{
 		const auto index = find_index(key);
@@ -591,7 +597,7 @@ public:
 	std::pair<iterator, bool> insert(value_type&& value) { return try_emplace(std::move(value.first), std::move(value.second)); }
 
 	// Accepts any order: insert_sorted() is the cheaper path for an already-ordered range
-	template <typename InputIterator>
+	template <FlatContainerInternal::Iterator InputIterator>
 	void insert(InputIterator first, InputIterator last)
 	{
 		if constexpr (std::forward_iterator<InputIterator>)
@@ -614,7 +620,7 @@ public:
 	void insert(std::initializer_list<value_type> values) { insert(values.begin(), values.end()); }
 
 	// Consumes its arguments only when it inserts: insert_or_assign forwards the same value again after a false result
-	template <typename KeyArgument, typename... MappedArguments>
+	template <typename KeyArgument = Key, typename... MappedArguments>
 	std::pair<iterator, bool> try_emplace(KeyArgument&& key, MappedArguments&&... mapped_arguments)
 	{
 		assert_not_batching();
@@ -631,7 +637,7 @@ public:
 		}
 	}
 
-	template <typename KeyArgument, typename MappedArgument>
+	template <typename KeyArgument = Key, typename MappedArgument>
 	std::pair<iterator, bool> insert_or_assign(KeyArgument&& key, MappedArgument&& value)
 	{
 		auto [position, inserted] = try_emplace(std::forward<KeyArgument>(key), std::forward<MappedArgument>(value));
@@ -665,6 +671,9 @@ public:
 		});
 		return iterator(this, first_index);
 	}
+
+	// For a braced key: not a default template argument, because braces that also fit an iterator would then select the iterator overload
+	size_type erase(const Key& key) { return erase<Key>(key); }
 
 	template <typename Query>
 	size_type erase(const Query& key)
@@ -727,7 +736,8 @@ public:
 		return original_size - kept;
 	}
 
-	template <typename InputIterator>
+	// Move iterators over another flat_map copy its entries, because dereferencing gives an entry of references: merge() moves them
+	template <FlatContainerInternal::Iterator InputIterator>
 	void insert_sorted(InputIterator first, InputIterator last)
 	{
 		assert_not_batching();
@@ -747,7 +757,7 @@ public:
 		merge_sorted(std::move(incoming_keys), std::move(incoming_values));
 	}
 
-	template <typename KeyArgument, typename MappedArgument>
+	template <typename KeyArgument = Key, typename MappedArgument>
 	[[nodiscard]] bool append_sorted_unique(KeyArgument&& key, MappedArgument&& value)
 	{
 		assert_not_batching();
@@ -771,7 +781,7 @@ public:
 		_batch_start = size();
 	}
 
-	template <typename KeyArgument, typename MappedArgument>
+	template <typename KeyArgument = Key, typename MappedArgument>
 	void append_unsorted(KeyArgument&& key, MappedArgument&& value)
 	{
 		assert(batch_open());
@@ -810,7 +820,7 @@ public:
 	}
 
 private:
-	static constexpr size_type no_batch = std::numeric_limits<size_type>::max();
+	static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
 
 	void assert_not_batching() const { assert(!batch_open()); }
 
@@ -862,7 +872,7 @@ private:
 		if constexpr (FlatContainerInternal::NothrowMovable<Key> && FlatContainerInternal::NothrowMovable<Mapped>)
 			return true;
 		else
-			return std::min(_keys.capacity(), _values.capacity()) - original_size >= appended_count; // Appended without reallocating
+			return (std::min)(_keys.capacity(), _values.capacity()) - original_size >= appended_count; // Appended without reallocating
 	}
 
 	// ValueIsDetached: the value has already been checked not to be one of this map's own
@@ -1082,8 +1092,8 @@ private:
 
 		std::vector<Key> merged_keys;
 		std::vector<Mapped> merged_values;
-		merged_keys.reserve(std::max(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
-		merged_values.reserve(std::max(size() + incoming_values.size(), _values.capacity()));
+		merged_keys.reserve((std::max)(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
+		merged_values.reserve((std::max)(size() + incoming_values.size(), _values.capacity()));
 
 		auto append_existing = [&](size_type index) {
 			merged_keys.emplace_back(std::move(_keys[index]));
@@ -1191,7 +1201,7 @@ private:
 	std::vector<Key> _keys;
 	std::vector<Mapped> _values;
 	NO_UNIQUE_ADDRESS Compare _compare{};
-	// While a batch is open, only the prefix before _batch_start is ordered and searchable.
+	// The number of entries from before begin_batch(): only these are ordered until the batch ends
 	size_type _batch_start = no_batch;
 };
 
@@ -1254,7 +1264,7 @@ public:
 
 	explicit flat_set(Compare compare): _compare(std::move(compare)) {}
 
-	template <typename InputIterator>
+	template <FlatContainerInternal::Iterator InputIterator>
 	flat_set(InputIterator first, InputIterator last, Compare compare = {}): _compare(std::move(compare)) { insert(first, last); }
 
 	flat_set(std::initializer_list<Key> values, Compare compare = {}): _compare(std::move(compare)) { insert(values); }
@@ -1364,37 +1374,37 @@ public:
 
 	friend void swap(flat_set& left, flat_set& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_iterator find(const Query& key) const
 	{
 		const auto index = find_index(key);
 		return _keys.begin() + static_cast<difference_type>(index);
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] size_type count(const Query& key) const
 	{
 		const auto [first, last] = equal_range_indices(key);
 		return last - first;
 	}
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_iterator lower_bound(const Query& key) const { return _keys.begin() + static_cast<difference_type>(lower_bound_index(key)); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] const_iterator upper_bound(const Query& key) const { return _keys.begin() + static_cast<difference_type>(upper_bound_index(key)); }
 
-	template <typename Query>
+	template <typename Query = Key>
 	[[nodiscard]] std::pair<const_iterator, const_iterator> equal_range(const Query& key) const
 	{
 		const auto [first, last] = equal_range_indices(key);
 		return { _keys.begin() + static_cast<difference_type>(first), _keys.begin() + static_cast<difference_type>(last) };
 	}
 
-	template <typename KeyArgument>
+	template <typename KeyArgument = Key>
 	std::pair<const_iterator, bool> insert(KeyArgument&& key)
 	{
 		assert_not_batching();
@@ -1412,7 +1422,7 @@ public:
 	}
 
 	// Accepts any order: insert_sorted() is the cheaper path for an already-ordered range
-	template <typename InputIterator>
+	template <FlatContainerInternal::Iterator InputIterator>
 	void insert(InputIterator first, InputIterator last)
 	{
 		if constexpr (std::forward_iterator<InputIterator>)
@@ -1443,6 +1453,9 @@ public:
 		assert_not_batching();
 		return move_entries([&] { return _keys.erase(first, last); });
 	}
+
+	// For a braced key: not a default template argument, because braces that also fit an iterator would then select the iterator overload
+	size_type erase(const Key& key) { return erase<Key>(key); }
 
 	template <typename Query>
 	size_type erase(const Query& key)
@@ -1503,7 +1516,7 @@ public:
 		return original_size - kept;
 	}
 
-	template <typename InputIterator>
+	template <FlatContainerInternal::Iterator InputIterator>
 	void insert_sorted(InputIterator first, InputIterator last)
 	{
 		assert_not_batching();
@@ -1512,7 +1525,7 @@ public:
 		merge_sorted(std::move(incoming_keys));
 	}
 
-	template <typename KeyArgument>
+	template <typename KeyArgument = Key>
 	[[nodiscard]] bool append_sorted_unique(KeyArgument&& key)
 	{
 		assert_not_batching();
@@ -1536,7 +1549,7 @@ public:
 		_batch_start = size();
 	}
 
-	template <typename KeyArgument>
+	template <typename KeyArgument = Key>
 	void append_unsorted(KeyArgument&& key)
 	{
 		assert(batch_open());
@@ -1572,7 +1585,7 @@ public:
 	}
 
 private:
-	static constexpr size_type no_batch = std::numeric_limits<size_type>::max();
+	static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
 
 	void assert_not_batching() const { assert(!batch_open()); }
 
@@ -1771,7 +1784,7 @@ private:
 		}
 
 		std::vector<Key> merged_keys;
-		merged_keys.reserve(std::max(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
+		merged_keys.reserve((std::max)(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
 
 		auto append_incoming = [&](size_type index) {
 			if (merged_keys.empty() || _compare(merged_keys.back(), incoming_keys[index]))
@@ -1813,7 +1826,7 @@ private:
 
 	std::vector<Key> _keys;
 	NO_UNIQUE_ADDRESS Compare _compare{};
-	// While a batch is open, only the prefix before _batch_start is ordered and searchable.
+	// The number of entries from before begin_batch(): only these are ordered until the batch ends
 	size_type _batch_start = no_batch;
 };
 

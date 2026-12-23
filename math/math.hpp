@@ -107,10 +107,10 @@ constexpr typename std::enable_if<std::is_integral<T>::value, T>::type abs(T val
 {
 	if constexpr (std::is_unsigned_v<T>)
 		return value;
-	else if (value > std::numeric_limits<T>::min())
+	else if (value > (std::numeric_limits<T>::min)())
 		return value >= 0 ? value : -value;
 	else // The most negative value has no positive counterpart: saturate rather than overflow
-		return std::numeric_limits<T>::max();
+		return (std::numeric_limits<T>::max)();
 }
 
 // Floating-point abs

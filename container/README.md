@@ -30,6 +30,12 @@ Whole vectors also move in and out without an element-by-element pass. `std::mov
 
 Both flat containers support ordinary insertion, merging a sorted range, inserting a range in any order, `append_sorted_unique()`, and batched unsorted appends. Between `begin_batch()` and `end_batch()`, ordered operations and iteration are invalid. Finalization sorts only the appended tail and merges it with the existing prefix. A tail or sorted range starting past the last existing key skips the merge entirely, so growing a container by repeated appends never rebuilds it. Existing entries win conflicts with a batch, and the first batch entry wins duplicates within that batch. `insert(first, last)` and the initializer-list `insert()` sort and merge a range under those same rules. `insert_sorted()` is the cheaper path when the range is known to be ordered. `abort_batch()` instead discards the appended tail and restores the state from before `begin_batch()`; `clear()` ends an open batch by discarding the container. Insertions and merges keep the capacity reserved so far, except `merge()` and `insert_sorted()` into an empty container, which take over the storage of the new entries.
 
+Iterators and references are invalidated by more operations than those of `std::map` and `std::set`:
+
+- **References** to keys and values, and `flat_set` iterators, are those of `std::vector`: an insertion or erasure invalidates those at and after its position. An insertion that reallocates invalidates all of them. So does a merge, a range or a batch that puts entries between existing ones, even within the reserved capacity.
+- **`flat_map` iterators** hold a pointer to the map and an index. After an insertion or erasure at or before its position, an iterator silently refers to another entry. Moving or swapping maps leaves an iterator with the map object it came from.
+- **`map[a] = map[b]`** is unsafe when `a` may be new: `map[b]` is evaluated first, and inserting `a` can invalidate its result. The same holds for any reference into the map assigned to `map[a]`; `insert_or_assign(a, map.at(b))` is safe.
+
 An operation that throws leaves the container unchanged, or empty if existing entries had already moved. Keys and values never get out of step.
 
 - **Keys or values whose move can throw:** a failed insertion may clear the container although nothing has moved yet, even when only an allocation failed. Telling the two apart would mean copying every entry when the storage grows.

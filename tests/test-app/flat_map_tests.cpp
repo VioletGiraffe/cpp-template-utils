@@ -3182,3 +3182,98 @@ TEST_CASE("a comparator without state takes no space in the flat containers", "[
 	set = other_set;
 	CHECK(set == other_set);
 }
+
+TEST_CASE("flat containers accept a key in braces", "[flat-map][flat-set]")
+{
+	using pair_key = std::pair<int, int>;
+
+	SECTION("flat_map")
+	{
+		flat_map<pair_key, std::string> map;
+		CHECK(map.try_emplace({ 1, 2 }, "a").second);
+		CHECK(map.insert_or_assign({ 0, 1 }, "b").second);
+		CHECK(map.append_sorted_unique({ 3, 0 }, "c"));
+		map.begin_batch();
+		map.append_unsorted({ 2, 2 }, "d");
+		map.end_batch();
+		CHECK((map.keys() == std::vector<pair_key>{ { 0, 1 }, { 1, 2 }, { 2, 2 }, { 3, 0 } }));
+
+		const auto& const_map = map;
+		CHECK(map.contains({ 1, 2 }));
+		CHECK_FALSE(map.contains({ 2, 1 }));
+		CHECK(map.count({ 1, 2 }) == 1);
+		CHECK(map.at({ 1, 2 }) == "a");
+		CHECK(const_map.at({ 1, 2 }) == "a");
+		CHECK(map.find({ 1, 2 }) == map.begin() + 1);
+		CHECK(const_map.find({ 1, 2 }) == const_map.begin() + 1);
+		CHECK(map.lower_bound({ 1, 3 }) == map.begin() + 2);
+		CHECK(const_map.lower_bound({ 1, 3 }) == const_map.begin() + 2);
+		CHECK(map.upper_bound({ 1, 2 }) == map.begin() + 2);
+		CHECK(const_map.upper_bound({ 1, 2 }) == const_map.begin() + 2);
+		CHECK(map.equal_range({ 1, 2 }).second == map.begin() + 2);
+		CHECK(const_map.equal_range({ 1, 2 }).second == const_map.begin() + 2);
+
+		// A pointer and an index is what a map iterator consists of, and 0 converts to a pointer
+		CHECK(map.erase({ 0, 1 }) == 1);
+		CHECK(map.erase({ 0, 1 }) == 0);
+		CHECK(map.erase({ 1, 2 }) == 1);
+		CHECK((map.keys() == std::vector<pair_key>{ { 2, 2 }, { 3, 0 } }));
+	}
+
+	SECTION("flat_set")
+	{
+		flat_set<pair_key> set;
+		CHECK(set.insert({ 1, 2 }).second);
+		CHECK(set.append_sorted_unique({ 3, 0 }));
+		set.begin_batch();
+		set.append_unsorted({ 2, 2 });
+		set.end_batch();
+		CHECK((set.keys() == std::vector<pair_key>{ { 1, 2 }, { 2, 2 }, { 3, 0 } }));
+
+		CHECK(set.contains({ 1, 2 }));
+		CHECK(set.count({ 2, 1 }) == 0);
+		CHECK(set.find({ 2, 2 }) == set.begin() + 1);
+		CHECK(set.lower_bound({ 1, 3 }) == set.begin() + 1);
+		CHECK(set.upper_bound({ 1, 2 }) == set.begin() + 1);
+		CHECK(set.equal_range({ 1, 2 }).second == set.begin() + 1);
+		CHECK(set.erase({ 1, 2 }) == 1);
+		CHECK(set.size() == 2);
+	}
+
+	SECTION("braces that also fit a list of keys are a list, as in std::set")
+	{
+		flat_set<std::string> strings;
+		strings.insert({ "b", "a" });
+		CHECK((strings.keys() == std::vector<std::string>{ "a", "b" }));
+
+		flat_set<int> numbers;
+		numbers.insert({ 5 });
+		numbers.insert({});
+		CHECK((numbers.keys() == std::vector<int>{ 5 }));
+	}
+}
+
+namespace {
+
+	// How many of the three take two such arguments: insert(), insert_sorted() and the constructor
+	template <typename Container, typename Argument>
+	constexpr int range_function_count = (requires(Container& container, Argument first, Argument last) { container.insert(first, last); } ? 1 : 0)
+		+ (requires(Container& container, Argument first, Argument last) { container.insert_sorted(first, last); } ? 1 : 0)
+		+ (std::is_constructible_v<Container, Argument, Argument> ? 1 : 0);
+
+}
+
+TEST_CASE("flat containers take only iterators as a range", "[flat-map][flat-set]")
+{
+	// Two integers would select the count and value constructor of std::vector
+	static_assert(range_function_count<flat_set<int>, int> == 0);
+	static_assert(range_function_count<flat_map<int, int>, int> == 0);
+	static_assert(range_function_count<flat_set<int>, const int*> == 3);
+	static_assert(range_function_count<flat_set<int>, std::istream_iterator<int>> == 3);
+	static_assert(range_function_count<flat_map<int, int>, std::map<int, int>::const_iterator> == 3);
+	static_assert(range_function_count<flat_map<int, int>, flat_map<int, int>::iterator> == 3);
+
+	std::istringstream input("3 1 2");
+	const flat_set<int> set{ std::istream_iterator<int>(input), std::istream_iterator<int>() };
+	CHECK((set.keys() == std::vector<int>{ 1, 2, 3 }));
+}
