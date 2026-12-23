@@ -1517,7 +1517,9 @@ private:
 				_keys.erase(_keys.begin() + static_cast<difference_type>(index));
 		} else {
 			constexpr bool grows_safely = FlatContainerInternal::RelocatesSafely<Key> && FlatContainerInternal::RelocatesSafely<Mapped>;
-			if (index == _values.size() && (grows_safely || existing_entries_intact(index, 1)))
+			// Not the size of the vector that has failed: libc++ leaves it cut off at index. _keys changes first, so if it is longer, it has succeeded
+			const auto original_size = _keys.size() > _values.size() ? _keys.size() - 1 : _values.size();
+			if (index == original_size && (grows_safely || existing_entries_intact(index, 1)))
 				truncate(index);
 			else
 				clear();
@@ -1799,10 +1801,11 @@ private:
 		if constexpr (FlatContainerInternal::NothrowMovable<Key>) { // No try block for the common types, see move_entries()
 			_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<KeyArgument>(key));
 		} else {
+			const bool is_append = index == size(); // Not in the handler: libc++ leaves the vector cut off at index
 			try {
 				_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<KeyArgument>(key));
 			} catch (...) {
-				if (index != size() || !(FlatContainerInternal::RelocatesSafely<Key> || existing_entries_intact(index, 1)))
+				if (!is_append || !(FlatContainerInternal::RelocatesSafely<Key> || existing_entries_intact(index, 1)))
 					clear();
 				throw;
 			}
