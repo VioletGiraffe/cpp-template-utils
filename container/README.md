@@ -32,13 +32,13 @@ Both flat containers support ordinary insertion, merging a sorted range, inserti
 
 Iterators and references are invalidated by more operations than those of `std::map` and `std::set`:
 
-- **References** to keys and values, and `flat_set` iterators, are those of `std::vector`: an insertion or erasure invalidates those at and after its position. An insertion that reallocates invalidates all of them. So does a merge, a range or a batch that puts entries between existing ones, even within the reserved capacity.
+- **References** to keys and values, and `flat_set` iterators, are those of `std::vector`: an insertion or erasure invalidates those at and after its position. An insertion that reallocates invalidates all of them. So may a merge, a range or a batch that puts entries between existing ones, even within the reserved capacity.
 - **`flat_map` iterators** hold a pointer to the map and an index. After an insertion or erasure at or before its position, an iterator silently refers to another entry. Moving or swapping maps leaves an iterator with the map object it came from.
 - **`map[a] = map[b]`** is unsafe when `a` may be new: `map[b]` is evaluated first, and inserting `a` can invalidate its result. The same holds for any reference into the map assigned to `map[a]`; `insert_or_assign(a, map.at(b))` is safe.
 
 An operation that throws leaves the container unchanged, or empty if existing entries had already moved. Keys and values never get out of step.
 
-- **Keys or values whose move can throw:** a failed insertion may clear the container although nothing has moved yet, even when only an allocation failed. Telling the two apart would mean copying every entry when the storage grows.
+- **Keys or values whose move can throw:** a failed insertion or merge may clear the container although no existing entry has moved yet, even when only an allocation failed. Telling the two apart would mean copying every entry when the storage grows.
 - **During a batch:** it stays open while the entries from before `begin_batch()` are intact, so `abort_batch()` can still restore them. If the container was cleared, the batch is closed; `batch_open()` tells the two apart.
 - **`merge()`:** the source is empty after a throw, also when the destination is unchanged.
 - **`insert_or_assign()` on an existing key:** if assigning the mapped value throws, that value is left as its own assignment operator leaves it.

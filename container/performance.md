@@ -205,7 +205,21 @@ The key and the value have the same type. "One of many" looks up in a random one
   - Fix: a range that doesn't fit grows the capacity by at least half; a merge reserves the old capacity again.
   - Ranges of ten entries at the end: nothing at 16 entries, 1.2-1.3x faster at 128, 2.8-3.7x at 1000, 10-22x at 10'000.
   - Eight merges into reserved capacity, with an insertion at the end after each: 1.1-1.8x.
-  - Cost: a merge allocates the reserved capacity again, however little of it is used. With 100 times more than needed, `flat_map` reads 0.42x at 10'000 `int` entries and 0.48x at 1000 strings, about 20 us per merge; 0.78-1.4x at the other sizes.
+  - Cost: a merge into new storage (see the next entry) allocates the reserved capacity again, however little of it is used: up to 2.4x slower with 100 times more than needed.
+- **Merging a few entries into many** (2026-12): `merge()`, `insert_sorted()`, ranges and batches
+  - Slow: every merge walked through all entries and moved them into new storage.
+  - Fix: with at least 16 existing entries per incoming one, the place of each is searched for, starting at the previous one. The entries behind the first place then shift within the storage, if it has room.
+  - Eight merges of eight entries into reserved capacity, with an insertion at the end after each: 1.5-1.7x faster at 128 entries, 2.8-5.4x at 1000, 4.1-13x at 10'000. With 100 times more capacity than needed 2.5-31x.
+  - Merges of more entries still walk, at the same speed as before. Searching there was up to 3.6x slower for `int`: several comparisons and a separate block move for every entry.
+  - The limit, one new key per N existing ones at random places, from 128 to 10'000 entries. A figure is the time of the walk over that of the search:
+
+    | N | 2 | 4 | 8 | 16 | 32 | 64 |
+    |---|---|---|---|---|---|---|
+    | `int`, with room | 0.33-0.60 | 0.41-0.62 | 0.76-0.99 | 1.2-1.6 | 2.0-2.5 | 2.4-4.5 |
+    | `int`, without | 0.31-0.47 | 0.34-0.53 | 0.64-0.73 | 0.98-1.2 | 1.1-2.2 | 1.0-3.5 |
+    | string, with room | 0.84-1.03 | 0.91-1.2 | 1.0-1.4 | 1.3-1.7 | 1.6-2.3 | 2.0-2.5 |
+    | string, without | 0.75-0.88 | 0.77-0.92 | 0.81-1.0 | 0.90-1.1 | 1.1-1.3 | 1.0-1.4 |
+
 - **Elements of a range read once** (2026-12)
   - Slow: `flat_map` read every element twice, once for the key and once for the value. An iterator that builds its entries built each one twice.
   - Range of computed entries: 1.4-1.8x faster for strings, no clear change for `int`.

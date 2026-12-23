@@ -11,6 +11,7 @@ RESTORE_COMPILER_WARNINGS
 #include <compare>
 #include <concepts>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -2754,6 +2755,24 @@ TEMPLATE_TEST_CASE("flat_map is unchanged or empty after any throw", "[flat-map]
 		});
 	}
 
+	SECTION("a few entries into many")
+	{
+		const auto make_large_map = [&] {
+			map_type map;
+			for (int key = 202; key <= 360; key += 2)
+				map.try_emplace(key, key * 10);
+			if (spare_capacity)
+				map.reserve(100);
+			else
+				map.shrink_to_fit();
+			return map;
+		};
+		const std::vector<std::pair<int, int>> with_new_first{ { 201, 10 }, { 204, 0 }, { 205, 50 }, { 361, 1610 } };
+		const std::vector<std::pair<int, int>> behind_the_first{ { 205, 50 }, { 204, 0 }, { 205, 0 }, { 355, 1550 } };
+		check_every_throw_point(make_large_map, [&](map_type& map) { map.insert_sorted(with_new_first.begin(), with_new_first.end()); });
+		check_every_throw_point(make_large_map, [&](map_type& map) { map.insert(behind_the_first.begin(), behind_the_first.end()); });
+	}
+
 	SECTION("merge and replace")
 	{
 		check([](map_type& map) {
@@ -2831,6 +2850,24 @@ TEMPLATE_TEST_CASE("flat_set is unchanged or empty after any throw", "[flat-set]
 		check([&](set_type& set) { set.insert(interleaved.begin(), interleaved.end()); });
 		check([&](set_type& set) { set.insert(past_the_end.begin(), past_the_end.end()); });
 		check([&](set_type& set) { set.insert_sorted(sorted.begin(), sorted.end()); });
+	}
+
+	SECTION("a few entries into many")
+	{
+		const auto make_large_set = [&] {
+			set_type set;
+			for (int key = 202; key <= 360; key += 2)
+				set.insert(key);
+			if (spare_capacity)
+				set.reserve(100);
+			else
+				set.shrink_to_fit();
+			return set;
+		};
+		const std::vector<int> with_new_first{ 201, 204, 205, 361 };
+		const std::vector<int> behind_the_first{ 205, 204, 205, 355 };
+		check_every_throw_point(make_large_set, [&](set_type& set) { set.insert_sorted(with_new_first.begin(), with_new_first.end()); });
+		check_every_throw_point(make_large_set, [&](set_type& set) { set.insert(behind_the_first.begin(), behind_the_first.end()); });
 	}
 
 	SECTION("merge and replace")
@@ -3334,6 +3371,10 @@ namespace functions_named_as_in_flat_map {
 	bool ordered_before(const Compare&, const Left&, const Right&) = delete;
 	template <typename Vector>
 	size_t capacity_for_append(const Vector&, typename Vector::size_type) = delete;
+	template <typename T>
+	void merge_in_place(std::vector<T>&, std::vector<T>&, const std::vector<FlatContainerInternal::insertion>&) = delete;
+	template <typename T>
+	void merge_into(std::vector<T>&, std::vector<T>&, std::vector<T>&, const std::vector<FlatContainerInternal::insertion>&) = delete;
 	template <typename Key, typename Compare>
 	bool sorted_and_unique(const std::vector<Key>&, const Compare&) = delete;
 
@@ -3381,4 +3422,185 @@ TEST_CASE("member functions of the flat containers can be passed as pointers", "
 	std::ranges::sort(sets, {}, &flat_set<int>::size);
 	CHECK(sets.front().empty());
 	CHECK(sets.back().size() == 3);
+}
+
+TEST_CASE("flat containers merge any two sets of keys with and without spare capacity", "[flat-map][flat-set]")
+{
+	// A container that is much larger than what is merged into it takes another path: here, one with other entries in front or behind
+	const int other_entries = GENERATE(0, -64, 64);
+	const int key_count = other_entries == 0 ? 6 : 4;
+	CAPTURE(other_entries);
+
+	std::vector<int> other_keys;
+	for (int index = 0; index < std::abs(other_entries); ++index)
+		other_keys.push_back(other_entries < 0 ? index - 1000 : index + 1000);
+
+	// Bit k of a pattern: key k is present. The value tells which side an entry comes from.
+	const auto make_keys = [&](unsigned pattern) {
+		std::vector<int> keys;
+		for (int key = 0; key < key_count; ++key) {
+			if (((pattern >> key) & 1u) != 0)
+				keys.push_back(key);
+		}
+		return keys;
+	};
+	const auto make_keys_with_others = [&](unsigned pattern) {
+		auto keys = make_keys(pattern);
+		keys.insert(other_entries < 0 ? keys.begin() : keys.end(), other_keys.begin(), other_keys.end());
+		return keys;
+	};
+
+	int wrong_results = 0;
+	int reallocations = 0;
+	for (unsigned existing_pattern = 0; existing_pattern < (1u << key_count); ++existing_pattern) {
+		for (unsigned incoming_pattern = 0; incoming_pattern < (1u << key_count); ++incoming_pattern) {
+			const auto existing_keys = make_keys_with_others(existing_pattern);
+			const auto incoming_keys = make_keys(incoming_pattern);
+			const auto expected_keys = make_keys_with_others(existing_pattern | incoming_pattern);
+			std::vector<std::string> expected_values;
+			std::vector<bool> expected_flags;
+			for (const int key : expected_keys) {
+				const bool was_here = key < 0 || key >= key_count || ((existing_pattern >> key) & 1u) != 0;
+				expected_values.push_back((was_here ? "existing " : "incoming ") + std::to_string(key));
+				expected_flags.push_back(was_here);
+			}
+
+			for (const bool spare_capacity : { false, true }) {
+				std::vector<std::string> existing_values;
+				for (const int key : existing_keys)
+					existing_values.push_back("existing " + std::to_string(key));
+				flat_map<int, std::string> map(sorted_unique, existing_keys, std::move(existing_values));
+				flat_map<int, bool> flag_map(sorted_unique, existing_keys, std::vector<bool>(existing_keys.size(), true));
+				flat_set<int> set(sorted_unique, existing_keys);
+				if (spare_capacity) {
+					map.reserve(existing_keys.size() + key_count);
+					flag_map.reserve(existing_keys.size() + key_count);
+					set.reserve(existing_keys.size() + key_count);
+				}
+				flat_map<int, std::string> incoming_map;
+				flat_map<int, bool> incoming_flags;
+				for (const int key : incoming_keys) {
+					incoming_map.try_emplace(key, "incoming " + std::to_string(key));
+					incoming_flags.try_emplace(key, false);
+				}
+
+				const auto* const storage = map.keys().data();
+				map.merge(std::move(incoming_map));
+				flag_map.merge(std::move(incoming_flags));
+				set.insert_sorted(incoming_keys.begin(), incoming_keys.end());
+
+				wrong_results += map.keys() == expected_keys && map.values() == expected_values ? 0 : 1;
+				wrong_results += flag_map.keys() == expected_keys && flag_map.values() == expected_flags ? 0 : 1;
+				wrong_results += set.keys() == expected_keys ? 0 : 1;
+				reallocations += map.keys().data() != storage ? 1 : 0;
+				if (spare_capacity && other_entries != 0)
+					REQUIRE(map.keys().data() == storage);
+			}
+		}
+	}
+	CHECK(wrong_results == 0);
+	CHECK(reallocations > 0); // Without spare capacity
+}
+
+TEST_CASE("flat containers merge random batches as std::map does", "[flat-map][flat-set]")
+{
+	uint32_t random = 1;
+	const auto next_random = [&random](uint32_t limit) {
+		random = random * 1664525u + 1013904223u;
+		return static_cast<int>((random >> 8) % limit);
+	};
+
+	for (int round = 0; round < 200; ++round) {
+		CAPTURE(round);
+		flat_map<int, int> map;
+		std::map<int, int> expected;
+		// Batches from one entry to several times the size of the map, with duplicates in them
+		for (int batch = 0; batch < 6; ++batch) {
+			std::vector<std::pair<int, int>> entries(static_cast<size_t>(1 + next_random(batch % 2 == 0 ? 120 : 8)));
+			for (auto& entry : entries)
+				entry = { next_random(500), next_random(1'000'000) };
+			map.insert(entries.begin(), entries.end());
+			expected.insert(entries.begin(), entries.end());
+		}
+		REQUIRE(std::equal(map.begin(), map.end(), expected.begin(), expected.end(), [](const auto& left, const auto& right) { return left.first == right.first && left.second == right.second; }));
+	}
+}
+
+TEST_CASE("a failed move of a new entry that goes in front of all others leaves the flat container unchanged", "[flat-map][flat-set]")
+{
+	struct failure {};
+
+	// The move of a negative value throws
+	struct fragile
+	{
+		explicit fragile(int value): value(value) {}
+		fragile(fragile&& other): value(other.value < 0 ? throw failure{} : other.value) {}
+		fragile& operator=(fragile&& other) { value = other.value < 0 ? throw failure{} : other.value; return *this; }
+		auto operator<=>(const fragile&) const = default;
+
+		int value;
+	};
+
+	const auto make_vector = [](size_t capacity, const std::vector<int>& values) {
+		std::vector<fragile> vector;
+		vector.reserve(capacity);
+		for (const int value : values)
+			vector.emplace_back(value);
+		return vector;
+	};
+
+	// Few and many new entries per existing one are merged differently
+	const size_t existing_count = GENERATE(2u, 40u);
+	const bool spare_capacity = GENERATE(true, false);
+	CAPTURE(existing_count, spare_capacity);
+	const size_t capacity = existing_count + (spare_capacity ? 2 : 0);
+	std::vector<int> keys;
+	for (size_t index = 0; index < existing_count; ++index)
+		keys.push_back(static_cast<int>(index) * 2 + 1);
+
+	flat_set<fragile> set(sorted_unique, make_vector(capacity, keys));
+	CHECK_THROWS_AS(set.merge(flat_set<fragile>(sorted_unique, make_vector(2, { -1, 2 }))), failure);
+	REQUIRE(set.size() == existing_count);
+	CHECK(set.front().value == 1);
+	CHECK(set.back().value == keys.back());
+
+	flat_map<int, fragile> map(sorted_unique, keys, make_vector(capacity, keys));
+	map.reserve(capacity);
+	CHECK_THROWS_AS(map.merge(flat_map<int, fragile>(sorted_unique, { 0, 2 }, make_vector(2, { -1, 20 }))), failure);
+	REQUIRE(map.size() == existing_count);
+	CHECK(map.at(1).value == 1);
+	CHECK(map.at(keys.back()).value == keys.back());
+}
+
+TEST_CASE("merging a few keys into a large flat container leaves the entries in front of them alone", "[flat-map][flat-set]")
+{
+	std::vector<counted_key> keys;
+	std::vector<counted_move> values;
+	for (int key = 0; key < 1000; ++key) {
+		keys.push_back({ key * 2 });
+		values.emplace_back(key);
+	}
+	flat_map<counted_key, counted_move, counted_less> map(sorted_unique, std::move(keys), std::move(values));
+	map.reserve(1010);
+	const auto* const entry_in_front = &map.keys()[989];
+
+	flat_map<counted_key, counted_move, counted_less> incoming;
+	CHECK(incoming.append_sorted_unique(counted_key{ 1980 }, counted_move(-3))); // Here already
+	CHECK(incoming.append_sorted_unique(counted_key{ 1981 }, counted_move(-1)));
+	CHECK(incoming.append_sorted_unique(counted_key{ 1985 }, counted_move(-2)));
+
+	counted_less::calls = 0;
+	counted_move::moves = 0;
+	map.merge(std::move(incoming));
+#ifdef NDEBUG
+	CHECK(counted_less::calls <= 25); // In a debug build, the asserts compare too
+#endif
+	CHECK(counted_move::moves == 11); // Nine existing values and the two new ones, once each
+	CHECK(&map.keys()[989] == entry_in_front);
+	CHECK(map.size() == 1002);
+	CHECK(map.keys()[990].value == 1980);
+	CHECK(map.keys()[991].value == 1981);
+	CHECK(map.values()[990].value == 990);
+	CHECK(map.values()[991].value == -1);
+	CHECK(map.values()[994].value == -2);
 }

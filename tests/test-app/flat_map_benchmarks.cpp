@@ -611,6 +611,48 @@ template <typename Container> void benchmarkMergesIntoReserved() { benchmarkMerg
 // Shows what it costs that a merge allocates the reserved capacity again
 template <typename Container> void benchmarkMergesIntoHuge() { benchmarkMerges<Container, 100>(); }
 
+enum class MergedKeys { New, NewWithSpareCapacity, Present };
+
+// The merged container is as large as the other one. New keys: each belongs between two existing ones.
+template <typename Container, MergedKeys mergedKeys>
+void benchmarkMergeOfEqualSize()
+{
+	for (const size_t elementCount : bulkElementCounts)
+	{
+		const auto sortedEntries = makeSortedEntries<Container>(2 * elementCount);
+		std::vector<Entry<Container>> existing;
+		std::vector<Entry<Container>> other;
+		for (size_t i = 0; i < sortedEntries.size(); i += 2)
+		{
+			existing.push_back(sortedEntries[i]);
+			other.push_back(sortedEntries[mergedKeys == MergedKeys::Present ? i : i + 1]);
+		}
+		const auto original = makeContainer<Container>(existing);
+		const auto mergedOriginal = makeContainer<Container>(other);
+
+		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
+		{
+			auto containers = copyPerRun(meter, original);
+			auto mergedPerRun = copyPerRun(meter, mergedOriginal);
+			if constexpr (mergedKeys == MergedKeys::NewWithSpareCapacity && Reservable<Container>)
+			{
+				for (Container& container : containers)
+					container.reserve(2 * elementCount);
+			}
+
+			meter.measure([&](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
+				container.merge(std::move(mergedPerRun[static_cast<size_t>(run)]));
+				return container.size();
+			});
+		};
+	}
+}
+
+template <typename Container> void benchmarkMergeNew() { benchmarkMergeOfEqualSize<Container, MergedKeys::New>(); }
+template <typename Container> void benchmarkMergeNewReserved() { benchmarkMergeOfEqualSize<Container, MergedKeys::NewWithSpareCapacity>(); }
+template <typename Container> void benchmarkMergePresent() { benchmarkMergeOfEqualSize<Container, MergedKeys::Present>(); }
+
 // Reading an element of this range builds the entry anew every time
 template <typename Container>
 void benchmarkComputedRange()
@@ -730,6 +772,24 @@ TEST_CASE("Benchmark - flat bulk: merges into reserved", "[!benchmark]")
 TEST_CASE("Benchmark - flat bulk: merges into 100x reserved", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(FLAT_AND_TREE_MAPS, benchmarkMergesIntoHuge);
+}
+
+TEST_CASE("Benchmark - flat bulk: merge as many new keys", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(FLAT_AND_TREE_MAPS, benchmarkMergeNew);
+	RUN_FOR_EVERY_TYPE(SETS, benchmarkMergeNew);
+}
+
+TEST_CASE("Benchmark - flat bulk: merge as many new keys into reserved", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(FLAT_AND_TREE_MAPS, benchmarkMergeNewReserved);
+	RUN_FOR_EVERY_TYPE(SETS, benchmarkMergeNewReserved);
+}
+
+TEST_CASE("Benchmark - flat bulk: merge the same keys", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(FLAT_AND_TREE_MAPS, benchmarkMergePresent);
+	RUN_FOR_EVERY_TYPE(SETS, benchmarkMergePresent);
 }
 
 // Not the sets: flat_set reads every element of a range once

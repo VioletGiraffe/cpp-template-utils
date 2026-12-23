@@ -188,6 +188,74 @@ namespace FlatContainerInternal {
 		Reference _reference;
 	};
 
+	// A new entry for a merge: the one at incoming_index of the incoming entries, to go in front of the existing one at position
+	struct insertion
+	{
+		std::size_t incoming_index;
+		std::size_t position;
+	};
+
+	// Merges into a vector that has room for the new elements: neither allocates nor moves an element in front of the first position
+	// The insertions must be in ascending order, as in merge_into()
+	template <typename T>
+	void merge_in_place(std::vector<T>& existing, std::vector<T>& incoming, const std::vector<insertion>& insertions)
+	{
+		assert(existing.capacity() - existing.size() >= insertions.size());
+
+		// Finds what the places past the current end receive: they are yet to be created, all others are assigned to
+		const auto original_size = existing.size();
+		auto existing_left = original_size;
+		auto insertions_left = insertions.size();
+		for (auto places = insertions.size(); places != 0; --places) {
+			if (insertions[insertions_left - 1].position == existing_left)
+				--insertions_left;
+			else
+				--existing_left;
+		}
+
+		auto next = insertions_left;
+		for (auto index = existing_left; ; ++index) {
+			for (; next != insertions.size() && insertions[next].position == index; ++next)
+				existing.push_back(std::move(incoming[insertions[next].incoming_index]));
+			if (index == original_size)
+				break;
+			existing.push_back(std::move(existing[index]));
+		}
+
+		// From the back: every element moves once, straight to its place
+		const auto at = [&existing](std::size_t index) { return existing.begin() + static_cast<typename std::vector<T>::difference_type>(index); };
+		while (insertions_left != 0) {
+			--insertions_left;
+			const auto [incoming_index, position] = insertions[insertions_left];
+			std::move_backward(at(position), at(existing_left), at(existing_left + insertions_left + 1));
+			existing[position + insertions_left] = std::move(incoming[incoming_index]);
+			existing_left = position;
+		}
+	}
+
+	// Merges into another vector, which must have room for everything
+	// merged may already hold some of the first new elements, but only ones with position 0
+	template <typename T>
+	void merge_into(std::vector<T>& merged, std::vector<T>& existing, std::vector<T>& incoming, const std::vector<insertion>& insertions)
+	{
+		assert(merged.capacity() >= existing.size() + insertions.size());
+
+		const auto append_existing = [&](std::size_t first, std::size_t last) {
+			const auto begin = std::make_move_iterator(existing.begin());
+			using difference_type = typename std::vector<T>::difference_type;
+			merged.insert(merged.end(), begin + static_cast<difference_type>(first), begin + static_cast<difference_type>(last));
+		};
+
+		auto existing_index = std::size_t{ 0 };
+		for (auto next = merged.size(); next < insertions.size(); ++next) {
+			const auto [incoming_index, position] = insertions[next];
+			append_existing(existing_index, position);
+			merged.push_back(std::move(incoming[incoming_index]));
+			existing_index = position;
+		}
+		append_existing(existing_index, existing.size());
+	}
+
 	// What differs in storage between the two containers: one vector, or two that are kept in step
 	// Entry i consists of element i of every vector
 	// The type properties are functions: MSVC 14.44 evaluates a constant with the class, when Mapped can still be incomplete
@@ -214,8 +282,15 @@ namespace FlatContainerInternal {
 		void shrink_entries_to_fit() { _keys.shrink_to_fit(); }
 		void reserve_entries(size_type count) { _keys.reserve(count); }
 		void reserve_entries_for_append(size_type count) { _keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count)); }
-		// Reserves no less than other has
-		void reserve_entries_as(const key_storage& other, size_type count) { _keys.reserve((std::max)(count, other._keys.capacity())); }
+		// As if other grew by count entries
+		void reserve_entries_grown(const key_storage& other, size_type count) { _keys.reserve(FlatContainerInternal::capacity_for_append(other._keys, count)); }
+
+		void merge_entries_in_place(key_storage& incoming, const std::vector<insertion>& insertions) { FlatContainerInternal::merge_in_place(_keys, incoming._keys, insertions); }
+
+		void merge_entries_into(key_storage& merged, key_storage& incoming, const std::vector<insertion>& insertions)
+		{
+			FlatContainerInternal::merge_into(merged._keys, _keys, incoming._keys, insertions);
+		}
 
 		// Used in loops over all entries, where MSVC would leave the move assignment of std::string as a call
 		FORCE_INLINE void move_entry(size_type to, size_type from) { FORCE_INLINE_CALLS { _keys[to] = std::move(_keys[from]); } }
@@ -279,11 +354,23 @@ namespace FlatContainerInternal {
 			_values.reserve(FlatContainerInternal::capacity_for_append(_values, count));
 		}
 
-		// Reserves no less than other has
-		void reserve_entries_as(const key_value_storage& other, size_type count)
+		// As if other grew by count entries
+		void reserve_entries_grown(const key_value_storage& other, size_type count)
 		{
-			_keys.reserve((std::max)(count, other._keys.capacity()));
-			_values.reserve((std::max)(count, other._values.capacity()));
+			_keys.reserve(FlatContainerInternal::capacity_for_append(other._keys, count));
+			_values.reserve(FlatContainerInternal::capacity_for_append(other._values, count));
+		}
+
+		void merge_entries_in_place(key_value_storage& incoming, const std::vector<insertion>& insertions)
+		{
+			FlatContainerInternal::merge_in_place(_keys, incoming._keys, insertions);
+			FlatContainerInternal::merge_in_place(_values, incoming._values, insertions);
+		}
+
+		void merge_entries_into(key_value_storage& merged, key_value_storage& incoming, const std::vector<insertion>& insertions)
+		{
+			FlatContainerInternal::merge_into(merged._keys, _keys, incoming._keys, insertions);
+			FlatContainerInternal::merge_into(merged._values, _values, incoming._values, insertions);
 		}
 
 		// See key_storage
@@ -368,8 +455,8 @@ namespace FlatContainerInternal {
 		}
 
 		// Existing entries win a key collision with the appended tail
-		// A throw before any existing entry has moved leaves the batch open: abort_batch() then restores the state from before begin_batch()
-		// A later throw clears the container, which ends the batch
+		// A throw from a comparison or an allocation leaves the batch open: abort_batch() then restores the state from before begin_batch()
+		// A throw from moving an entry may clear the container, which ends the batch
 		void end_batch()
 		{
 			assert(batch_open());
@@ -466,7 +553,7 @@ namespace FlatContainerInternal {
 			}
 		}
 
-		// For an operation in which only the moves of existing entries can throw
+		// For an operation in which only the moves of entries can throw
 		// Without a try block for the types that can't: MSVC doesn't inline a function that has one, not even with __forceinline
 		template <typename Operation>
 		decltype(auto) move_entries(Operation&& operation)
@@ -660,7 +747,6 @@ namespace FlatContainerInternal {
 			}
 
 			// Everything incoming sorts past the last existing key, so no existing entry moves and none can collide
-			// Deduplication runs after the test: it never changes front(), and the merge path below deduplicates as it goes
 			if (_compare(_keys.back(), incoming._keys.front())) {
 				deduplicate_sorted(incoming);
 				const auto original_size = size();
@@ -676,8 +762,46 @@ namespace FlatContainerInternal {
 				return;
 			}
 
+			// Both take about the same time with one incoming entry per 16 existing ones, see container/performance.md
+			if (incoming._keys.size() <= size() / 16)
+				merge_few(incoming);
+			else
+				merge_many(incoming);
+		}
+
+	private:
+		static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
+
+		// Searches for the place of every incoming entry, then shifts the existing ones behind the first place, in the same storage if it has room
+		void merge_few(Storage& incoming)
+		{
+			// All comparisons come first: until an existing entry moves, a throw leaves the container unchanged
+			const auto insertions = find_insertions(incoming);
+			if (insertions.empty())
+				return;
+
+			// Every existing entry moves before a new one that goes in front of them all: a throw from that last move would lose them
+			const bool in_place_is_safe = Storage::nothrow_movable() || insertions.front().position != 0;
+			if (in_place_is_safe && this->smallest_capacity() - size() >= insertions.size()) {
+				move_entries([&] { this->merge_entries_in_place(incoming, insertions); });
+				return;
+			}
+
 			Storage merged;
-			merged.reserve_entries_as(*this, size() + incoming._keys.size()); // The caller may have reserved more
+			merged.reserve_entries_grown(*this, insertions.size());
+			if constexpr (!Storage::nothrow_movable()) { // A throw from these moves leaves the container unchanged
+				for (size_type index = 0; index < insertions.size() && insertions[index].position == 0; ++index)
+					merged.append_entry_from(incoming, insertions[index].incoming_index);
+			}
+			move_entries([&] { this->merge_entries_into(merged, incoming, insertions); });
+			static_cast<Storage&>(*this) = std::move(merged);
+		}
+
+		// Walks through the existing and the incoming entries side by side, into new storage
+		void merge_many(Storage& incoming)
+		{
+			Storage merged;
+			merged.reserve_entries_grown(*this, incoming._keys.size());
 
 			auto append_incoming = [&](size_type index) {
 				if (merged._keys.empty() || _compare(merged._keys.back(), incoming._keys[index]))
@@ -716,9 +840,6 @@ namespace FlatContainerInternal {
 
 			static_cast<Storage&>(*this) = std::move(merged);
 		}
-
-	private:
-		static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
 
 		// True when sorting the appended tail on its own leaves the whole container ordered and collision-free
 		// An empty prefix qualifies trivially: there is nothing in front for the tail to collide with
@@ -771,6 +892,44 @@ namespace FlatContainerInternal {
 			}
 
 			deduplicate_sorted(*this, from);
+		}
+
+		// The incoming entries that are new, each with its place. Requires incoming to be sorted, with or without duplicates
+		// An existing entry wins a collision, and the first of several equivalent incoming ones
+		[[nodiscard]] std::vector<insertion> find_insertions(const Storage& incoming) const
+		{
+			std::vector<insertion> insertions;
+			insertions.reserve(incoming._keys.size());
+
+			auto position = lower_bound_index(incoming._keys.front());
+			for (size_type index = 0; index < incoming._keys.size(); ++index) {
+				const Key& key = incoming._keys[index];
+				if (index != 0)
+					position = lower_bound_index_from(position, key);
+				if (matches_at(position, key))
+					continue;
+				// Equivalent keys have the same place
+				if (!insertions.empty() && insertions.back().position == position && !_compare(incoming._keys[insertions.back().incoming_index], key))
+					continue;
+
+				insertions.push_back({ index, position });
+			}
+			return insertions;
+		}
+
+		// Requires every key in front of first to be less than key
+		// Doubles its step until it is past the place: a place close to first takes few comparisons, any other up to twice as many as a binary search
+		[[nodiscard]] size_type lower_bound_index_from(size_type first, const Key& key) const
+		{
+			auto probe = first;
+			for (size_type step = 1; probe < size() && _compare(_keys[probe], key); step *= 2) {
+				first = probe + 1;
+				probe += step;
+			}
+
+			const auto last = (std::min)(probe, size());
+			return static_cast<size_type>(std::lower_bound(_keys.begin() + static_cast<difference_type>(first), _keys.begin() + static_cast<difference_type>(last), key,
+				[this](const Key& stored_key, const Key& searched_key) { return _compare(stored_key, searched_key); }) - _keys.begin());
 		}
 
 		// Keeps the first of each group of equivalent keys, considering only the entries from from on
