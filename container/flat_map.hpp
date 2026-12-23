@@ -628,7 +628,7 @@ public:
 		assert_not_batching();
 		assert(position._container == this && position._index < size());
 		const auto index = position._index;
-		clear_on_throw([&] {
+		move_entries([&] {
 			_keys.erase(_keys.begin() + static_cast<difference_type>(index));
 			_values.erase(_values.begin() + static_cast<difference_type>(index));
 		});
@@ -640,7 +640,7 @@ public:
 		assert_not_batching();
 		assert(first._container == this && last._container == this && first._index <= last._index && last._index <= size());
 		const auto first_index = first._index;
-		clear_on_throw([&] {
+		move_entries([&] {
 			_keys.erase(_keys.begin() + static_cast<difference_type>(first._index), _keys.begin() + static_cast<difference_type>(last._index));
 			_values.erase(_values.begin() + static_cast<difference_type>(first._index), _values.begin() + static_cast<difference_type>(last._index));
 		});
@@ -788,6 +788,17 @@ private:
 			clear();
 			throw;
 		}
+	}
+
+	// For an operation in which only the moves of existing entries can throw
+	// Without a try block for the types that can't: MSVC doesn't inline a function that has one, not even with __forceinline
+	template <typename Operation>
+	decltype(auto) move_entries(Operation&& operation)
+	{
+		if constexpr (FlatContainerInternal::NothrowMovable<Key> && FlatContainerInternal::NothrowMovable<Mapped>)
+			return operation();
+		else
+			return clear_on_throw(operation);
 	}
 
 	// For an operation that may reallocate, without changing any entry
@@ -1379,13 +1390,13 @@ public:
 	const_iterator erase(const_iterator position)
 	{
 		assert_not_batching();
-		return clear_on_throw([&] { return _keys.erase(position); });
+		return move_entries([&] { return _keys.erase(position); });
 	}
 
 	const_iterator erase(const_iterator first, const_iterator last)
 	{
 		assert_not_batching();
-		return clear_on_throw([&] { return _keys.erase(first, last); });
+		return move_entries([&] { return _keys.erase(first, last); });
 	}
 
 	template <typename Query>
@@ -1518,6 +1529,17 @@ private:
 		}
 	}
 
+	// For an operation in which only the moves of existing entries can throw
+	// Without a try block for the types that can't: MSVC doesn't inline a function that has one, not even with __forceinline
+	template <typename Operation>
+	decltype(auto) move_entries(Operation&& operation)
+	{
+		if constexpr (FlatContainerInternal::NothrowMovable<Key>)
+			return operation();
+		else
+			return clear_on_throw(operation);
+	}
+
 	// For an operation that may reallocate, without changing any entry
 	template <typename Operation>
 	void relocate(Operation&& operation)
@@ -1540,28 +1562,32 @@ private:
 	template <typename KeyArgument>
 	void insert_key(size_type index, KeyArgument&& key)
 	{
-		try {
+		if constexpr (FlatContainerInternal::NothrowMovable<Key>) { // No try block for the common types, see move_entries()
 			_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<KeyArgument>(key));
-		} catch (...) {
-			if constexpr (!FlatContainerInternal::NothrowMovable<Key>) {
+		} else {
+			try {
+				_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<KeyArgument>(key));
+			} catch (...) {
 				if (index != size() || !(FlatContainerInternal::RelocatesSafely<Key> || existing_keys_intact(index, 1)))
 					clear();
+				throw;
 			}
-			throw;
 		}
 	}
 
 	template <typename KeyArgument>
 	void append_key(KeyArgument&& key)
 	{
-		try {
+		if constexpr (FlatContainerInternal::RelocatesSafely<Key>) { // No try block for the common types, see move_entries()
 			_keys.emplace_back(std::forward<KeyArgument>(key));
-		} catch (...) {
-			if constexpr (!FlatContainerInternal::RelocatesSafely<Key>) {
+		} else {
+			try {
+				_keys.emplace_back(std::forward<KeyArgument>(key));
+			} catch (...) {
 				if (!existing_keys_intact(size(), 1))
 					clear();
+				throw;
 			}
-			throw;
 		}
 	}
 
