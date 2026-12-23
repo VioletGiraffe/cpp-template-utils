@@ -3277,3 +3277,108 @@ TEST_CASE("flat containers take only iterators as a range", "[flat-map][flat-set
 	const flat_set<int> set{ std::istream_iterator<int>(input), std::istream_iterator<int>() };
 	CHECK((set.keys() == std::vector<int>{ 1, 2, 3 }));
 }
+
+namespace {
+
+	struct map_tree_node
+	{
+		int value = 0;
+		flat_map<int, map_tree_node> children;
+	};
+
+	struct set_tree_node;
+
+	struct set_tree_node_less
+	{
+		bool operator()(const set_tree_node& left, const set_tree_node& right) const;
+	};
+
+	struct set_tree_node
+	{
+		int value = 0;
+		flat_set<set_tree_node, set_tree_node_less> children;
+	};
+
+	bool set_tree_node_less::operator()(const set_tree_node& left, const set_tree_node& right) const { return left.value < right.value; }
+
+}
+
+TEST_CASE("flat containers can be members of the type they hold", "[flat-map][flat-set]")
+{
+	map_tree_node map_root;
+	map_root.children[2].children[1].value = 5;
+	map_root.children[1].value = 3;
+	const auto map_copy = map_root;
+	CHECK(map_copy.children.at(2).children.at(1).value == 5);
+	CHECK(erase_if(map_root.children, [](const auto& entry) { return entry.second.value == 3; }) == 1);
+
+	set_tree_node set_root;
+	set_root.children.insert(set_tree_node{ .value = 2, .children = {} });
+	set_root.children.insert(set_tree_node{ .value = 1, .children = set_root.children });
+	CHECK(set_root.children.front().children.front().value == 2);
+}
+
+namespace functions_named_as_in_flat_map {
+
+	struct key
+	{
+		int value;
+	};
+
+	struct less
+	{
+		bool operator()(const key& left, const key& right) const { return left.value < right.value; }
+	};
+
+	template <typename Compare, typename Left, typename Right>
+	bool ordered_before(const Compare&, const Left&, const Right&) = delete;
+	template <typename Vector>
+	size_t capacity_for_append(const Vector&, typename Vector::size_type) = delete;
+	template <typename Key, typename Compare>
+	bool sorted_and_unique(const std::vector<Key>&, const Compare&) = delete;
+
+}
+
+TEST_CASE("flat containers never call functions from the namespace of the key", "[flat-map][flat-set]")
+{
+	using namespace functions_named_as_in_flat_map;
+
+	const std::vector<key> keys{ { 2 }, { 1 } };
+	flat_set<key, functions_named_as_in_flat_map::less> set;
+	set.insert(keys.begin(), keys.end());
+	set.merge(flat_set<key, functions_named_as_in_flat_map::less>{ key{ 3 } });
+	CHECK(set.size() == 3);
+	CHECK(set.upper_bound(key{ 2 })->value == 3);
+}
+
+TEST_CASE("erase_if() takes a predicate that can't be copied or moved", "[flat-map][flat-set]")
+{
+	struct pinned_predicate
+	{
+		explicit pinned_predicate(int limit): limit(limit) {}
+		pinned_predicate(const pinned_predicate&) = delete;
+		bool operator()(int key) const { return key < limit; }
+		bool operator()(const flat_map<int, int>::const_reference& entry) const { return entry.first < limit; }
+
+		int limit;
+	};
+
+	flat_set<int> set{ 1, 2, 3 };
+	CHECK(erase_if(set, pinned_predicate(3)) == 2);
+	flat_map<int, int> map{ { 1, 1 }, { 2, 2 }, { 3, 3 } };
+	CHECK(erase_if(map, pinned_predicate(3)) == 2);
+}
+
+TEST_CASE("member functions of the flat containers can be passed as pointers", "[flat-map][flat-set]")
+{
+	flat_map<int, int> map{ { 1, 10 }, { 2, 20 } };
+	CHECK(std::invoke(&flat_map<int, int>::size, map) == 2);
+	void (flat_map<int, int>::*const clear)() = &flat_map<int, int>::clear;
+	(map.*clear)();
+	CHECK(map.empty());
+
+	std::vector<flat_set<int>> sets{ { 1, 2, 3 }, {}, { 1 } };
+	std::ranges::sort(sets, {}, &flat_set<int>::size);
+	CHECK(sets.front().empty());
+	CHECK(sets.back().size() == 3);
+}

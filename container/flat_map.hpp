@@ -188,6 +188,620 @@ namespace FlatContainerInternal {
 		Reference _reference;
 	};
 
+	// What differs in storage between the two containers: one vector, or two that are kept in step
+	// Entry i consists of element i of every vector
+	// The type properties are functions: MSVC 14.44 evaluates a constant with the class, when Mapped can still be incomplete
+	template <typename Key>
+	struct key_storage
+	{
+		using size_type = typename std::vector<Key>::size_type;
+		using difference_type = typename std::vector<Key>::difference_type;
+
+		[[nodiscard]] static consteval bool nothrow_movable() { return NothrowMovable<Key>; }
+		[[nodiscard]] static consteval bool relocates_safely() { return RelocatesSafely<Key>; }
+		[[nodiscard]] static consteval bool cheap_to_copy() { return CheapToCopy<Key>; }
+
+		std::vector<Key> _keys;
+
+		// What the predicate of erase_if() takes
+		[[nodiscard]] const Key& entry(size_type index) const { return _keys[index]; }
+
+		[[nodiscard]] size_type smallest_capacity() const noexcept { return _keys.capacity(); }
+		[[nodiscard]] bool vectors_in_step() const noexcept { return true; }
+
+		void clear_entries() noexcept { _keys.clear(); }
+		void swap_entries(key_storage& other) noexcept { _keys.swap(other._keys); }
+		void shrink_entries_to_fit() { _keys.shrink_to_fit(); }
+		void reserve_entries(size_type count) { _keys.reserve(count); }
+		void reserve_entries_for_append(size_type count) { _keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count)); }
+		// Reserves no less than other has
+		void reserve_entries_as(const key_storage& other, size_type count) { _keys.reserve((std::max)(count, other._keys.capacity())); }
+
+		// Used in loops over all entries, where MSVC would leave the move assignment of std::string as a call
+		FORCE_INLINE void move_entry(size_type to, size_type from) { FORCE_INLINE_CALLS { _keys[to] = std::move(_keys[from]); } }
+		FORCE_INLINE void append_entry_from(key_storage& source, size_type index) { _keys.emplace_back(std::move(source._keys[index])); }
+
+		void append_all_from(key_storage& source)
+		{
+			_keys.insert(_keys.end(), std::make_move_iterator(source._keys.begin()), std::make_move_iterator(source._keys.end()));
+		}
+
+		void truncate(size_type new_size) { _keys.erase(_keys.begin() + static_cast<difference_type>(new_size), _keys.end()); }
+	};
+
+	template <typename Key, typename Mapped>
+	struct key_value_storage
+	{
+		using mapped_type = Mapped;
+		using size_type = typename std::vector<Key>::size_type;
+		using difference_type = typename std::vector<Key>::difference_type;
+
+		[[nodiscard]] static consteval bool nothrow_movable() { return NothrowMovable<Key> && NothrowMovable<Mapped>; }
+		[[nodiscard]] static consteval bool relocates_safely() { return RelocatesSafely<Key> && RelocatesSafely<Mapped>; }
+		[[nodiscard]] static consteval bool cheap_to_copy() { return CheapToCopy<Key> && CheapToCopy<Mapped>; }
+
+		std::vector<Key> _keys;
+		std::vector<Mapped> _values;
+
+		// What the predicate of erase_if() takes: the same type as flat_map::const_reference
+		[[nodiscard]] flat_map_reference<Key, Mapped, const typename std::vector<Mapped>::const_reference> entry(size_type index) const { return { _keys[index], _values[index] }; }
+
+		[[nodiscard]] size_type smallest_capacity() const noexcept { return (std::min)(_keys.capacity(), _values.capacity()); }
+		[[nodiscard]] bool vectors_in_step() const noexcept { return _keys.size() == _values.size(); }
+
+		void clear_entries() noexcept
+		{
+			_keys.clear();
+			_values.clear();
+		}
+
+		void swap_entries(key_value_storage& other) noexcept
+		{
+			_keys.swap(other._keys);
+			_values.swap(other._values);
+		}
+
+		void shrink_entries_to_fit()
+		{
+			_keys.shrink_to_fit();
+			_values.shrink_to_fit();
+		}
+
+		void reserve_entries(size_type count)
+		{
+			_keys.reserve(count);
+			_values.reserve(count);
+		}
+
+		void reserve_entries_for_append(size_type count)
+		{
+			_keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count));
+			_values.reserve(FlatContainerInternal::capacity_for_append(_values, count));
+		}
+
+		// Reserves no less than other has
+		void reserve_entries_as(const key_value_storage& other, size_type count)
+		{
+			_keys.reserve((std::max)(count, other._keys.capacity()));
+			_values.reserve((std::max)(count, other._values.capacity()));
+		}
+
+		// See key_storage
+		FORCE_INLINE void move_entry(size_type to, size_type from)
+		{
+			FORCE_INLINE_CALLS {
+				_keys[to] = std::move(_keys[from]);
+				_values[to] = std::move(_values[from]);
+			}
+		}
+
+		FORCE_INLINE void append_entry_from(key_value_storage& source, size_type index)
+		{
+			_keys.emplace_back(std::move(source._keys[index]));
+			_values.emplace_back(std::move(source._values[index]));
+		}
+
+		void append_all_from(key_value_storage& source)
+		{
+			_keys.insert(_keys.end(), std::make_move_iterator(source._keys.begin()), std::make_move_iterator(source._keys.end()));
+			_values.insert(_values.end(), std::make_move_iterator(source._values.begin()), std::make_move_iterator(source._values.end()));
+		}
+
+		// Also when only one of the vectors has the entries from new_size on
+		void truncate(size_type new_size)
+		{
+			_keys.erase(_keys.begin() + static_cast<difference_type>(new_size), _keys.end());
+			_values.erase(_values.begin() + static_cast<difference_type>(new_size), _values.end());
+		}
+	};
+
+	template <typename Storage>
+	constexpr bool has_keys_only = false;
+	template <typename Key>
+	constexpr bool has_keys_only<key_storage<Key>> = true;
+
+	// Everything that flat_map and flat_set have in common: search, batches, merging, and the state after an exception
+	template <typename Key, typename Compare, typename Storage>
+	class flat_container_base : protected Storage
+	{
+	public:
+		using size_type = typename std::vector<Key>::size_type;
+		using difference_type = typename std::vector<Key>::difference_type;
+
+		[[nodiscard]] bool empty() const noexcept { return _keys.empty(); }
+		[[nodiscard]] size_type size() const noexcept { return _keys.size(); }
+		[[nodiscard]] bool batch_open() const noexcept { return _batch_start != no_batch; }
+		[[nodiscard]] const Compare& key_comp() const noexcept { return _compare; }
+
+		// Ends an open batch as well
+		void clear() noexcept
+		{
+			this->clear_entries();
+			_batch_start = no_batch;
+		}
+
+		void reserve(size_type count) { relocate([&] { this->reserve_entries(count); }); }
+
+		void shrink_to_fit()
+		{
+			assert_not_batching();
+			relocate([&] { this->shrink_entries_to_fit(); });
+		}
+
+		template <typename Query = Key>
+		[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
+
+		template <typename Query = Key>
+		[[nodiscard]] size_type count(const Query& key) const
+		{
+			const auto [first, last] = equal_range_indices(key);
+			return last - first;
+		}
+
+		// Ordered operations and iteration are invalid until the batch ends: only the prefix before it stays sorted
+		// Three ways out: end_batch() merges the appended tail, abort_batch() discards it, clear() discards everything
+		// A batch left open silently breaks lookups wherever the asserts are compiled out: the appended keys are unsorted
+		void begin_batch()
+		{
+			assert_not_batching();
+			_batch_start = size();
+		}
+
+		// Existing entries win a key collision with the appended tail
+		// A throw before any existing entry has moved leaves the batch open: abort_batch() then restores the state from before begin_batch()
+		// A later throw clears the container, which ends the batch
+		void end_batch()
+		{
+			assert(batch_open());
+			assert(_batch_start <= size());
+			const auto batch_start = _batch_start;
+			_batch_start = no_batch;
+			try {
+				merge_appended_tail(batch_start);
+			} catch (...) {
+				if (batch_start <= size()) // False once cleared: the entries from before the batch are gone
+					_batch_start = batch_start;
+				throw;
+			}
+		}
+
+		// Restores exactly what begin_batch() saw: the appended tail is erased, everything older is kept
+		// The way out when an append throws or the caller gives up: end_batch() would commit the partial batch
+		void abort_batch()
+		{
+			assert(batch_open());
+			assert(_batch_start <= size());
+			this->truncate(_batch_start);
+			_batch_start = no_batch;
+		}
+
+	protected:
+		using Storage::_keys;
+
+		flat_container_base() = default;
+		flat_container_base(const flat_container_base&) = default;
+
+		// The comparator moves too: other needs a new one if a moved-from comparator does not work, as with std::function
+		flat_container_base(flat_container_base&& other) noexcept(std::is_nothrow_move_constructible_v<Compare>)
+			: Storage(std::move(static_cast<Storage&>(other))), _batch_start(std::exchange(other._batch_start, no_batch)), _compare(std::move(other._compare)) {}
+
+		flat_container_base& operator=(const flat_container_base& other) requires std::is_copy_assignable_v<Compare>
+		{
+			_compare = other._compare;
+			clear_on_throw([&] { static_cast<Storage&>(*this) = other; });
+			_batch_start = other._batch_start;
+			return *this;
+		}
+
+		flat_container_base& operator=(flat_container_base&& other) noexcept(std::is_nothrow_move_assignable_v<Compare>) requires std::is_move_assignable_v<Compare>
+		{
+			if (this != &other) {
+				_compare = std::move(other._compare);
+				static_cast<Storage&>(*this) = std::move(static_cast<Storage&>(other));
+				_batch_start = other._batch_start;
+				other.clear();
+			}
+			return *this;
+		}
+
+		~flat_container_base() = default;
+
+		explicit flat_container_base(Compare compare): _compare(std::move(compare)) {}
+
+		flat_container_base(Storage storage, Compare compare): Storage(std::move(storage)), _compare(std::move(compare)) { assert(this->vectors_in_step()); }
+
+		// An open batch survives: _batch_start travels with the entries it indexes into
+		void swap_with(flat_container_base& other) noexcept(std::is_nothrow_swappable_v<Compare>)
+		{
+			using std::swap;
+			swap(_compare, other._compare); // First: only this can throw
+			this->swap_entries(other);
+			std::swap(_batch_start, other._batch_start);
+		}
+
+		void merge_with(flat_container_base&& other)
+		{
+			assert(this != &other);
+			assert_not_batching();
+			other.assert_not_batching();
+			assert(FlatContainerInternal::sorted_and_unique(other._keys, _compare));
+			// Emptying other up front keeps it empty even when the merge throws partway through moving the entries out
+			Storage incoming(std::move(static_cast<Storage&>(other)));
+			other.clear();
+			merge_sorted(std::move(incoming));
+		}
+
+		void assert_not_batching() const { assert(!batch_open()); }
+
+		// For an operation that moves existing entries: a throw from it would leave them unsorted or half moved
+		// Not for a loop: variables captured by reference would stay in memory instead of registers
+		template <typename Operation>
+		decltype(auto) clear_on_throw(Operation&& operation)
+		{
+			try {
+				return operation();
+			} catch (...) {
+				clear();
+				throw;
+			}
+		}
+
+		// For an operation in which only the moves of existing entries can throw
+		// Without a try block for the types that can't: MSVC doesn't inline a function that has one, not even with __forceinline
+		template <typename Operation>
+		decltype(auto) move_entries(Operation&& operation)
+		{
+			if constexpr (Storage::nothrow_movable())
+				return operation();
+			else
+				return clear_on_throw(operation);
+		}
+
+		// For an operation that may reallocate, without changing any entry
+		template <typename Operation>
+		void relocate(Operation&& operation)
+		{
+			if constexpr (Storage::relocates_safely())
+				operation();
+			else
+				clear_on_throw(operation);
+		}
+
+		void reserve_for_append(size_type count) { relocate([&] { this->reserve_entries_for_append(count); }); }
+
+		// For the handler of a failed append: true when it can't have damaged any existing entry
+		[[nodiscard]] bool existing_entries_intact(size_type original_size, size_type appended_count) const noexcept
+		{
+			if constexpr (Storage::nothrow_movable())
+				return true;
+			else
+				return this->smallest_capacity() - original_size >= appended_count; // Appended without reallocating
+		}
+
+		template <typename Query>
+		using search_type = FlatContainerInternal::search_type<Key, Compare, Query>;
+
+		template <typename Query>
+		[[nodiscard]] size_type lower_bound_index(const Query& query) const
+		{
+			assert_not_batching();
+			const search_type<Query>& key = query;
+			return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
+				[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
+		}
+
+		template <typename Query>
+		[[nodiscard]] size_type upper_bound_index(const Query& query) const
+		{
+			assert_not_batching();
+			const search_type<Query>& key = query;
+			return static_cast<size_type>(std::upper_bound(_keys.begin(), _keys.end(), key,
+				[this](const auto& searched_key, const Key& stored_key) { return FlatContainerInternal::ordered_before(_compare, searched_key, stored_key); }) - _keys.begin());
+		}
+
+		// Requires index to be at or after the key's lower bound, so only one direction is left to compare
+		template <typename SearchedKey>
+		[[nodiscard]] bool matches_at(size_type index, const SearchedKey& key) const
+		{
+			return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
+		}
+
+		template <typename Query>
+		[[nodiscard]] size_type find_index(const Query& query) const
+		{
+			const search_type<Query>& key = query;
+			const auto index = lower_bound_index(key);
+			return matches_at(index, key) ? index : size();
+		}
+
+		template <typename Query>
+		[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& query) const
+		{
+			const search_type<Query>& key = query;
+			const auto index = lower_bound_index(key);
+			return { matches_at(index, key) ? index : size(), index };
+		}
+
+		// A transparent comparator can match one query to several adjacent keys
+		// Linear in the number of matches: there is usually at most one, and a second binary search would cost more
+		template <typename Query>
+		[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
+		{
+			const search_type<Query>& key = query;
+			const auto first = lower_bound_index(key);
+			auto last = first;
+			if constexpr (std::same_as<search_type<Query>, Key>) {
+				if (matches_at(first, key))
+					++last;
+			} else {
+				while (matches_at(last, key))
+					++last;
+			}
+			return { first, last };
+		}
+
+		// Compacts the vectors in a single pass: erasing one at a time relocates the tail once per removal
+		template <typename Predicate>
+		size_type erase_entries_if(Predicate& predicate)
+		{
+			assert_not_batching();
+
+			const auto original_size = size();
+			// A copy of a small predicate stays in a register: read through the reference, it would be loaded for every entry
+			std::conditional_t<std::is_trivially_copy_constructible_v<Predicate> && CheapToCopy<Predicate>, Predicate, Predicate&> local_predicate(predicate);
+			const auto rejected = [&](size_type index) { return static_cast<bool>(local_predicate(this->entry(index))); };
+			const auto next_kept = [&](size_type index) {
+				while (index < original_size && rejected(index))
+					++index;
+				return index;
+			};
+
+			auto kept = size_type{ 0 };
+			while (kept < original_size && !rejected(kept))
+				++kept;
+
+			// Up to the first move, a throw from the predicate leaves every entry in place
+			auto index = next_kept(kept + 1);
+			try {
+				if constexpr (Storage::cheap_to_copy()) {
+					if (index < original_size) {
+						this->move_entry(kept, index);
+						++kept;
+						++index;
+					}
+					// Moves the rejected entries too, for the next kept one to overwrite: when the matches follow no pattern, a branch is mispredicted
+					for (; index < original_size; ++index) {
+						const bool is_rejected = rejected(index);
+						this->move_entry(kept, index);
+						kept += static_cast<size_type>(!is_rejected);
+					}
+				} else {
+					for (; index < original_size; index = next_kept(index + 1)) {
+						this->move_entry(kept, index);
+						++kept;
+					}
+				}
+			} catch (...) {
+				clear();
+				throw;
+			}
+
+			this->truncate(kept);
+			return original_size - kept;
+		}
+
+		// Never touches _batch_start: end_batch() owns that transition, including restoring it when this throws
+		void merge_appended_tail(size_type batch_start)
+		{
+			if (batch_start == size()) // Nothing was appended, so there is no tail to place
+				return;
+
+			if constexpr (has_keys_only<Storage>) {
+				// Stable: deduplication then keeps the earliest of several equivalent appended keys
+				std::stable_sort(_keys.begin() + static_cast<difference_type>(batch_start), _keys.end(), _compare);
+
+				// The tail is sorted by now, so its smallest key sits at batch_start and one comparison settles the whole question
+				// Deduplicating it where it lies is then the whole job: nothing before it moves, and no temporary is built
+				if (batch_start == 0 || _compare(_keys[batch_start - 1], _keys[batch_start])) {
+					deduplicate_sorted(*this, batch_start);
+					return;
+				}
+
+				Storage incoming{ std::vector<Key>(std::make_move_iterator(_keys.begin() + static_cast<difference_type>(batch_start)), std::make_move_iterator(_keys.end())) };
+				this->truncate(batch_start);
+				merge_sorted(std::move(incoming));
+			} else {
+				// Sorting the tail where it already lies is the whole job: nothing before it moves, and no temporaries are built
+				if (tail_sorts_after_prefix(batch_start)) {
+					sort_and_deduplicate(batch_start);
+					return;
+				}
+
+				Storage incoming;
+				const auto order = sorted_tail_indices(batch_start);
+				incoming.reserve_entries(order.size());
+				for (const auto index : order)
+					incoming.append_entry_from(*this, index);
+
+				this->truncate(batch_start);
+				merge_sorted(std::move(incoming));
+			}
+		}
+
+		void merge_sorted(Storage&& incoming)
+		{
+			assert(incoming.vectors_in_step());
+			if (incoming._keys.empty())
+				return;
+			if (empty()) {
+				deduplicate_sorted(incoming);
+				static_cast<Storage&>(*this) = std::move(incoming);
+				return;
+			}
+
+			// Everything incoming sorts past the last existing key, so no existing entry moves and none can collide
+			// Deduplication runs after the test: it never changes front(), and the merge path below deduplicates as it goes
+			if (_compare(_keys.back(), incoming._keys.front())) {
+				deduplicate_sorted(incoming);
+				const auto original_size = size();
+				try {
+					this->append_all_from(incoming);
+				} catch (...) {
+					if (existing_entries_intact(original_size, incoming._keys.size()))
+						this->truncate(original_size);
+					else
+						clear();
+					throw;
+				}
+				return;
+			}
+
+			Storage merged;
+			merged.reserve_entries_as(*this, size() + incoming._keys.size()); // The caller may have reserved more
+
+			auto append_incoming = [&](size_type index) {
+				if (merged._keys.empty() || _compare(merged._keys.back(), incoming._keys[index]))
+					merged.append_entry_from(incoming, index);
+			};
+
+			auto incoming_index = size_type{ 0 };
+
+			// Everything up to the first existing entry is settled before that entry moves: until then, a throw leaves the container unchanged
+			while (incoming_index < incoming._keys.size() && _compare(incoming._keys[incoming_index], _keys.front()))
+				append_incoming(incoming_index++);
+			if (incoming_index < incoming._keys.size() && !_compare(_keys.front(), incoming._keys[incoming_index])) // A collision: the existing entry wins
+				++incoming_index;
+
+			try {
+				auto existing_index = size_type{ 0 };
+				merged.append_entry_from(*this, existing_index++);
+				while (existing_index < size() && incoming_index < incoming._keys.size()) {
+					if (_compare(_keys[existing_index], incoming._keys[incoming_index])) {
+						merged.append_entry_from(*this, existing_index++);
+					} else if (_compare(incoming._keys[incoming_index], _keys[existing_index])) {
+						append_incoming(incoming_index++);
+					} else {
+						merged.append_entry_from(*this, existing_index++);
+						++incoming_index;
+					}
+				}
+				while (existing_index < size())
+					merged.append_entry_from(*this, existing_index++);
+				while (incoming_index < incoming._keys.size())
+					append_incoming(incoming_index++);
+			} catch (...) {
+				clear();
+				throw;
+			}
+
+			static_cast<Storage&>(*this) = std::move(merged);
+		}
+
+	private:
+		static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
+
+		// True when sorting the appended tail on its own leaves the whole container ordered and collision-free
+		// An empty prefix qualifies trivially: there is nothing in front for the tail to collide with
+		[[nodiscard]] bool tail_sorts_after_prefix(size_type batch_start) const
+		{
+			if (batch_start == 0)
+				return true;
+
+			const Key& last_existing = _keys[batch_start - 1];
+			return std::all_of(_keys.begin() + static_cast<difference_type>(batch_start), _keys.end(),
+				[&](const Key& key) { return _compare(last_existing, key); });
+		}
+
+		// The indices of the entries from batch_start on, in the order of their keys
+		// Stable: deduplication then keeps the earliest of several equivalent appended keys
+		[[nodiscard]] std::vector<size_type> sorted_tail_indices(size_type batch_start) const
+		{
+			std::vector<size_type> order(size() - batch_start);
+			for (size_type index = 0; index < order.size(); ++index)
+				order[index] = batch_start + index;
+			std::stable_sort(order.begin(), order.end(), [this](size_type left, size_type right) { return _compare(_keys[left], _keys[right]); });
+			return order;
+		}
+
+		// Sorts and deduplicates [from, size()) in place, leaving anything before it untouched
+		// Requires every key at or after from to be greater than the one before it, so no duplicate straddles the boundary
+		void sort_and_deduplicate(size_type from)
+		{
+			// Indexed relative to from but stores absolute indices: order[j] names the element belonging at from + j
+			auto order = sorted_tail_indices(from);
+
+			for (size_type start = 0; start < order.size(); ++start) {
+				if (order[start] == from + start)
+					continue;
+
+				Key key = std::move(_keys[from + start]);
+				typename Storage::mapped_type value = std::move(this->_values[from + start]);
+				auto destination = start;
+				for (;;) {
+					const auto source = order[destination];
+					order[destination] = from + destination;
+					if (source == from + start) {
+						_keys[from + destination] = std::move(key);
+						this->_values[from + destination] = std::move(value);
+						break;
+					}
+					this->move_entry(from + destination, source);
+					destination = source - from;
+				}
+			}
+
+			deduplicate_sorted(*this, from);
+		}
+
+		// Keeps the first of each group of equivalent keys, considering only the entries from from on
+		void deduplicate_sorted(Storage& entries, size_type from = 0) const
+		{
+			if constexpr (has_keys_only<Storage>) {
+				// Not the loop below: that one loads the address of the keys for every key, std::unique() reads through iterators
+				auto& keys = entries._keys;
+				keys.erase(std::unique(keys.begin() + static_cast<difference_type>(from), keys.end(),
+					[this](const Key& left, const Key& right) { return !_compare(left, right); }), keys.end());
+			} else {
+				assert(entries.vectors_in_step());
+				auto unique_size = from;
+				for (size_type index = from; index < entries._keys.size(); ++index) {
+					if (unique_size != from && !_compare(entries._keys[unique_size - 1], entries._keys[index]))
+						continue;
+					if (unique_size != index)
+						entries.move_entry(unique_size, index);
+					++unique_size;
+				}
+				entries.truncate(unique_size);
+			}
+		}
+
+		// The number of entries from before begin_batch(): only these are ordered until the batch ends
+		size_type _batch_start = no_batch;
+
+	protected:
+		NO_UNIQUE_ADDRESS Compare _compare{}; // Must be the last member, see the macro
+	};
+
 } // namespace FlatContainerInternal
 
 // Marks the overloads that adopt a caller's vectors as they are: ordered by the container's comparator, no duplicate keys
@@ -195,8 +809,10 @@ struct sorted_unique_t { explicit sorted_unique_t() = default; };
 inline constexpr sorted_unique_t sorted_unique{};
 
 template <typename Key, typename Mapped, typename Compare = std::less<>>
-class flat_map
+class flat_map : public FlatContainerInternal::flat_container_base<Key, Compare, FlatContainerInternal::key_value_storage<Key, Mapped>>
 {
+	using base = FlatContainerInternal::flat_container_base<Key, Compare, FlatContainerInternal::key_value_storage<Key, Mapped>>;
+
 	static_assert(!std::is_same_v<Key, bool>, "flat_map: bool keys are not supported, std::vector<bool> stores no bool that a key reference could refer to");
 
 public:
@@ -204,8 +820,8 @@ public:
 	using mapped_type = Mapped;
 	using value_type = std::pair<Key, Mapped>;
 	using key_compare = Compare;
-	using size_type = typename std::vector<Key>::size_type;
-	using difference_type = typename std::vector<Key>::difference_type;
+	using size_type = typename base::size_type;
+	using difference_type = typename base::difference_type;
 	using mapped_reference = typename std::vector<Mapped>::reference;
 	using const_mapped_reference = typename std::vector<Mapped>::const_reference;
 
@@ -331,64 +947,39 @@ public:
 	};
 
 	flat_map() = default;
-	flat_map(const flat_map&) = default;
-
-	// The comparator moves too: other needs a new one if a moved-from comparator does not work, as with std::function
-	flat_map(flat_map&& other) noexcept(std::is_nothrow_move_constructible_v<Compare>)
-		: _keys(std::move(other._keys)), _values(std::move(other._values)), _compare(std::move(other._compare)), _batch_start(std::exchange(other._batch_start, no_batch)) {}
-
-	flat_map& operator=(const flat_map& other) requires std::is_copy_assignable_v<Compare>
-	{
-		_compare = other._compare;
-		clear_on_throw([&] {
-			_keys = other._keys;
-			_values = other._values;
-		});
-		_batch_start = other._batch_start;
-		return *this;
-	}
-
-	flat_map& operator=(flat_map&& other) noexcept(std::is_nothrow_move_assignable_v<Compare>) requires std::is_move_assignable_v<Compare>
-	{
-		if (this != &other) {
-			_compare = std::move(other._compare);
-			_keys = std::move(other._keys);
-			_values = std::move(other._values);
-			_batch_start = other._batch_start;
-			other.clear();
-		}
-		return *this;
-	}
-
-	~flat_map() = default;
-
-	explicit flat_map(Compare compare): _compare(std::move(compare)) {}
+	explicit flat_map(Compare compare): base(std::move(compare)) {}
 
 	template <FlatContainerInternal::Iterator InputIterator>
-	flat_map(InputIterator first, InputIterator last, Compare compare = {}): _compare(std::move(compare)) { insert(first, last); }
+	flat_map(InputIterator first, InputIterator last, Compare compare = {}): base(std::move(compare)) { insert(first, last); }
 
-	flat_map(std::initializer_list<value_type> values, Compare compare = {}): _compare(std::move(compare)) { insert(values); }
+	flat_map(std::initializer_list<value_type> values, Compare compare = {}): base(std::move(compare)) { insert(values); }
 
 	// Adopts the vectors untouched: the caller's ordering and uniqueness are asserted, never established
 	flat_map(sorted_unique_t, std::vector<Key> keys, std::vector<Mapped> values, Compare compare = {})
-		: _keys(std::move(keys)), _values(std::move(values)), _compare(std::move(compare))
+		: base({ std::move(keys), std::move(values) }, std::move(compare))
 	{
-		assert(_keys.size() == _values.size());
 		assert(FlatContainerInternal::sorted_and_unique(_keys, _compare));
 	}
 
 	// Sorts and deduplicates in place: the entries never leave the vectors handed in
 	flat_map(std::vector<Key> keys, std::vector<Mapped> values, Compare compare = {})
-		: _keys(std::move(keys)), _values(std::move(values)), _compare(std::move(compare))
+		: base({ std::move(keys), std::move(values) }, std::move(compare))
 	{
-		assert(_keys.size() == _values.size());
 		merge_appended_tail(0);
 	}
 
-	[[nodiscard]] bool empty() const noexcept { return _keys.empty(); }
-	[[nodiscard]] size_type size() const noexcept { return _keys.size(); }
-	[[nodiscard]] bool batch_open() const noexcept { return _batch_start != no_batch; }
-	[[nodiscard]] const Compare& key_comp() const noexcept { return _compare; }
+	using base::empty;
+	using base::size;
+	using base::batch_open;
+	using base::key_comp;
+	using base::clear;
+	using base::reserve;
+	using base::shrink_to_fit;
+	using base::contains;
+	using base::count;
+	using base::begin_batch;
+	using base::end_batch;
+	using base::abort_batch;
 
 	// Constrained so equality_comparable reports false rather than the body failing on use
 	[[nodiscard]] friend bool operator==(const flat_map& left, const flat_map& right)
@@ -474,52 +1065,9 @@ public:
 
 	// Consumes other entirely: a colliding entry is dropped, not left behind as std::map::merge leaves it
 	// Entries already here win a collision, as they do when a batch ends
-	void merge(flat_map&& other)
-	{
-		assert(this != &other);
-		assert_not_batching();
-		other.assert_not_batching();
-		assert(FlatContainerInternal::sorted_and_unique(other._keys, _compare));
-		// Emptying other up front keeps it empty even when the merge throws partway through moving the entries out
-		auto [keys, values] = std::move(other).extract();
-		merge_sorted(std::move(keys), std::move(values));
-	}
+	void merge(flat_map&& other) { base::merge_with(std::move(other)); }
 
-	// Ends an open batch as well
-	void clear() noexcept
-	{
-		_keys.clear();
-		_values.clear();
-		_batch_start = no_batch;
-	}
-
-	void reserve(size_type count)
-	{
-		relocate([&] {
-			_keys.reserve(count);
-			_values.reserve(count);
-		});
-	}
-
-	void shrink_to_fit()
-	{
-		assert_not_batching();
-		relocate([&] {
-			_keys.shrink_to_fit();
-			_values.shrink_to_fit();
-		});
-	}
-
-	// An open batch survives: _batch_start travels with the vectors it indexes into
-	void swap(flat_map& other) noexcept(std::is_nothrow_swappable_v<Compare>)
-	{
-		using std::swap;
-		swap(_compare, other._compare); // First: only this can throw
-		_keys.swap(other._keys);
-		_values.swap(other._values);
-		std::swap(_batch_start, other._batch_start);
-	}
-
+	void swap(flat_map& other) noexcept(std::is_nothrow_swappable_v<Compare>) { base::swap_with(other); }
 	friend void swap(flat_map& left, flat_map& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
 
 	template <typename Query = Key>
@@ -534,16 +1082,6 @@ public:
 	{
 		const auto index = find_index(key);
 		return const_iterator(this, index);
-	}
-
-	template <typename Query = Key>
-	[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
-
-	template <typename Query = Key>
-	[[nodiscard]] size_type count(const Query& key) const
-	{
-		const auto [first, last] = equal_range_indices(key);
-		return last - first;
 	}
 
 	template <typename Query = Key>
@@ -683,57 +1221,12 @@ public:
 		return last - first;
 	}
 
-	// Compacts both vectors in a single pass: erasing one at a time relocates the tail once per removal
 	// The predicate takes the same const proxy dereferencing an iterator yields, so it can read but not reorder
 	// It must not keep a reference to an entry it has already seen: kept entries move, and others are written over them, while it runs
 	template <typename Predicate>
 	friend size_type erase_if(flat_map& container, Predicate predicate)
 	{
-		container.assert_not_batching();
-
-		const auto original_size = container.size();
-		const auto rejected = [&](size_type index) { return static_cast<bool>(predicate(const_reference{ container._keys[index], container._values[index] })); };
-		const auto next_kept = [&](size_type index) {
-			while (index < original_size && rejected(index))
-				++index;
-			return index;
-		};
-
-		auto kept = size_type{ 0 };
-		while (kept < original_size && !rejected(kept))
-			++kept;
-
-		// Up to the first move, a throw from the predicate leaves every entry in place
-		auto index = next_kept(kept + 1);
-		try {
-			if constexpr (FlatContainerInternal::CheapToCopy<Key> && FlatContainerInternal::CheapToCopy<Mapped>) {
-				if (index < original_size) {
-					container._keys[kept] = std::move(container._keys[index]);
-					container._values[kept] = std::move(container._values[index]);
-					++kept;
-					++index;
-				}
-				// Moves the rejected entries too, for the next kept one to overwrite: when the matches follow no pattern, a branch is mispredicted
-				for (; index < original_size; ++index) {
-					const bool is_rejected = rejected(index);
-					container._keys[kept] = std::move(container._keys[index]);
-					container._values[kept] = std::move(container._values[index]);
-					kept += static_cast<size_type>(!is_rejected);
-				}
-			} else {
-				for (; index < original_size; index = next_kept(index + 1)) {
-					container._keys[kept] = std::move(container._keys[index]);
-					container._values[kept] = std::move(container._values[index]);
-					++kept;
-				}
-			}
-		} catch (...) {
-			container.clear();
-			throw;
-		}
-
-		container.truncate(kept);
-		return original_size - kept;
+		return container.erase_entries_if(predicate);
 	}
 
 	// Move iterators over another flat_map copy its entries, because dereferencing gives an entry of references: merge() moves them
@@ -741,20 +1234,17 @@ public:
 	void insert_sorted(InputIterator first, InputIterator last)
 	{
 		assert_not_batching();
-		std::vector<Key> incoming_keys;
-		std::vector<Mapped> incoming_values;
-		if constexpr (std::forward_iterator<InputIterator>) {
-			const auto count = static_cast<size_type>(std::distance(first, last));
-			incoming_keys.reserve(count);
-			incoming_values.reserve(count);
-		}
+		FlatContainerInternal::key_value_storage<Key, Mapped> incoming;
+		if constexpr (std::forward_iterator<InputIterator>)
+			incoming.reserve_entries(static_cast<size_type>(std::distance(first, last)));
+
 		for (; first != last; ++first) {
 			auto&& entry = *first; // Read once: the iterator may compute it
-			incoming_keys.emplace_back(std::forward<decltype(entry)>(entry).first);
-			incoming_values.emplace_back(std::forward<decltype(entry)>(entry).second);
+			incoming._keys.emplace_back(std::forward<decltype(entry)>(entry).first);
+			incoming._values.emplace_back(std::forward<decltype(entry)>(entry).second);
 		}
-		assert(std::is_sorted(incoming_keys.begin(), incoming_keys.end(), _compare));
-		merge_sorted(std::move(incoming_keys), std::move(incoming_values));
+		assert(std::is_sorted(incoming._keys.begin(), incoming._keys.end(), _compare));
+		merge_sorted(std::move(incoming));
 	}
 
 	template <typename KeyArgument = Key, typename MappedArgument>
@@ -772,15 +1262,6 @@ public:
 		}
 	}
 
-	// Ordered operations and iteration are invalid until the batch ends: only the prefix before it stays sorted
-	// Three ways out: end_batch() merges the appended tail, abort_batch() discards it, clear() discards everything
-	// A batch left open silently breaks lookups wherever the asserts are compiled out: the appended keys are unsorted
-	void begin_batch()
-	{
-		assert_not_batching();
-		_batch_start = size();
-	}
-
 	template <typename KeyArgument = Key, typename MappedArgument>
 	void append_unsorted(KeyArgument&& key, MappedArgument&& value)
 	{
@@ -791,89 +1272,24 @@ public:
 	void append_unsorted(const value_type& value) { append_unsorted(value.first, value.second); }
 	void append_unsorted(value_type&& value) { append_unsorted(std::move(value.first), std::move(value.second)); }
 
-	// Existing entries win a key collision with the appended tail
-	// A throw before any existing entry has moved leaves the batch open: abort_batch() then restores the state from before begin_batch()
-	// A later throw clears the container, which ends the batch
-	void end_batch()
-	{
-		assert(batch_open());
-		assert(_batch_start <= size());
-		const auto batch_start = _batch_start;
-		_batch_start = no_batch;
-		try {
-			merge_appended_tail(batch_start);
-		} catch (...) {
-			if (batch_start <= size()) // False once cleared: the entries from before the batch are gone
-				_batch_start = batch_start;
-			throw;
-		}
-	}
-
-	// Restores exactly what begin_batch() saw: the appended tail is erased, everything older is kept
-	// The way out when an append throws or the caller gives up: end_batch() would commit the partial batch
-	void abort_batch()
-	{
-		assert(batch_open());
-		assert(_batch_start <= size());
-		truncate(_batch_start);
-		_batch_start = no_batch;
-	}
-
 private:
-	static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
-
-	void assert_not_batching() const { assert(!batch_open()); }
-
-	// For an operation that moves existing entries: a throw from it would leave them unsorted or half moved
-	// Not for a loop: variables captured by reference would stay in memory instead of registers
-	template <typename Operation>
-	decltype(auto) clear_on_throw(Operation&& operation)
-	{
-		try {
-			return operation();
-		} catch (...) {
-			clear();
-			throw;
-		}
-	}
-
-	// For an operation in which only the moves of existing entries can throw
-	// Without a try block for the types that can't: MSVC doesn't inline a function that has one, not even with __forceinline
-	template <typename Operation>
-	decltype(auto) move_entries(Operation&& operation)
-	{
-		if constexpr (FlatContainerInternal::NothrowMovable<Key> && FlatContainerInternal::NothrowMovable<Mapped>)
-			return operation();
-		else
-			return clear_on_throw(operation);
-	}
-
-	// For an operation that may reallocate, without changing any entry
-	template <typename Operation>
-	void relocate(Operation&& operation)
-	{
-		if constexpr (FlatContainerInternal::RelocatesSafely<Key> && FlatContainerInternal::RelocatesSafely<Mapped>)
-			operation();
-		else
-			clear_on_throw(operation);
-	}
-
-	void reserve_for_append(size_type count)
-	{
-		relocate([&] {
-			_keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count));
-			_values.reserve(FlatContainerInternal::capacity_for_append(_values, count));
-		});
-	}
-
-	// For the handler of a failed append: true when it can't have damaged any existing entry
-	[[nodiscard]] bool existing_entries_intact(size_type original_size, size_type appended_count) const noexcept
-	{
-		if constexpr (FlatContainerInternal::NothrowMovable<Key> && FlatContainerInternal::NothrowMovable<Mapped>)
-			return true;
-		else
-			return (std::min)(_keys.capacity(), _values.capacity()) - original_size >= appended_count; // Appended without reallocating
-	}
+	using base::_keys;
+	using base::_values;
+	using base::truncate;
+	using base::_compare;
+	using base::assert_not_batching;
+	using base::clear_on_throw;
+	using base::move_entries;
+	using base::reserve_for_append;
+	using base::existing_entries_intact;
+	using base::lower_bound_index;
+	using base::upper_bound_index;
+	using base::find_index;
+	using base::find_or_insertion_index;
+	using base::equal_range_indices;
+	using base::erase_entries_if;
+	using base::merge_appended_tail;
+	using base::merge_sorted;
 
 	// ValueIsDetached: the value has already been checked not to be one of this map's own
 	template <bool ValueIsDetached = false, typename KeyArgument, typename... MappedArguments>
@@ -948,261 +1364,6 @@ private:
 				clear();
 		}
 	}
-
-	// Drops the entries from new_size on, also when only one of the vectors has them
-	void truncate(size_type new_size)
-	{
-		_keys.erase(_keys.begin() + static_cast<difference_type>(new_size), _keys.end());
-		_values.erase(_values.begin() + static_cast<difference_type>(new_size), _values.end());
-	}
-
-	template <typename Query>
-	using search_type = FlatContainerInternal::search_type<Key, Compare, Query>;
-
-	template <typename Query>
-	[[nodiscard]] size_type lower_bound_index(const Query& query) const
-	{
-		assert_not_batching();
-		const search_type<Query>& key = query;
-		return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
-			[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
-	}
-
-	template <typename Query>
-	[[nodiscard]] size_type upper_bound_index(const Query& query) const
-	{
-		assert_not_batching();
-		const search_type<Query>& key = query;
-		return static_cast<size_type>(std::upper_bound(_keys.begin(), _keys.end(), key,
-			[this](const auto& searched_key, const Key& stored_key) { return FlatContainerInternal::ordered_before(_compare, searched_key, stored_key); }) - _keys.begin());
-	}
-
-	// Requires index to be at or after the key's lower bound, so only one direction is left to compare
-	template <typename SearchedKey>
-	[[nodiscard]] bool matches_at(size_type index, const SearchedKey& key) const
-	{
-		return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
-	}
-
-	template <typename Query>
-	[[nodiscard]] size_type find_index(const Query& query) const
-	{
-		const search_type<Query>& key = query;
-		const auto index = lower_bound_index(key);
-		return matches_at(index, key) ? index : size();
-	}
-
-	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& query) const
-	{
-		const search_type<Query>& key = query;
-		const auto index = lower_bound_index(key);
-		return { matches_at(index, key) ? index : size(), index };
-	}
-
-	// A transparent comparator can match one query to several adjacent keys
-	// Linear in the number of matches: there is usually at most one, and a second binary search would cost more
-	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
-	{
-		const search_type<Query>& key = query;
-		const auto first = lower_bound_index(key);
-		auto last = first;
-		if constexpr (std::same_as<search_type<Query>, Key>) {
-			if (matches_at(first, key))
-				++last;
-		} else {
-			while (matches_at(last, key))
-				++last;
-		}
-		return { first, last };
-	}
-
-	// Never touches _batch_start: end_batch() owns that transition, including restoring it when this throws
-	// True when sorting the appended tail on its own leaves the whole container ordered and collision-free
-	// An empty prefix qualifies trivially: there is nothing in front for the tail to collide with
-	[[nodiscard]] bool tail_sorts_after_prefix(size_type batch_start) const
-	{
-		if (batch_start == 0)
-			return true;
-
-		const Key& last_existing = _keys[batch_start - 1];
-		return std::all_of(_keys.begin() + static_cast<difference_type>(batch_start), _keys.end(),
-			[&](const Key& key) { return _compare(last_existing, key); });
-	}
-
-	void merge_appended_tail(size_type batch_start)
-	{
-		if (batch_start == size()) // Nothing was appended, so there is no tail to place
-			return;
-
-		// Sorting the tail where it already lies is the whole job: nothing before it moves, and no temporaries are built
-		if (tail_sorts_after_prefix(batch_start)) {
-			sort_and_deduplicate(batch_start);
-			return;
-		}
-
-		std::vector<size_type> order(size() - batch_start);
-		for (size_type index = 0; index < order.size(); ++index)
-			order[index] = batch_start + index;
-		sort_indices_by_key(order);
-
-		std::vector<Key> incoming_keys;
-		std::vector<Mapped> incoming_values;
-		incoming_keys.reserve(order.size());
-		incoming_values.reserve(order.size());
-		for (const auto index : order) {
-			incoming_keys.emplace_back(std::move(_keys[index]));
-			incoming_values.emplace_back(std::move(_values[index]));
-		}
-
-		truncate(batch_start);
-		merge_sorted(std::move(incoming_keys), std::move(incoming_values));
-	}
-
-	void merge_sorted(std::vector<Key>&& incoming_keys, std::vector<Mapped>&& incoming_values)
-	{
-		assert(incoming_keys.size() == incoming_values.size());
-		if (incoming_keys.empty())
-			return;
-		if (empty()) {
-			deduplicate_sorted(incoming_keys, incoming_values);
-			_keys = std::move(incoming_keys);
-			_values = std::move(incoming_values);
-			return;
-		}
-
-		// Everything incoming sorts past the last existing key, so no existing entry moves and none can collide
-		// Deduplication runs after the test: it never changes front(), and the merge path below deduplicates as it goes
-		if (_compare(_keys.back(), incoming_keys.front())) {
-			deduplicate_sorted(incoming_keys, incoming_values);
-			const auto original_size = size();
-			try {
-				_keys.insert(_keys.end(), std::make_move_iterator(incoming_keys.begin()), std::make_move_iterator(incoming_keys.end()));
-				_values.insert(_values.end(), std::make_move_iterator(incoming_values.begin()), std::make_move_iterator(incoming_values.end()));
-			} catch (...) {
-				if (existing_entries_intact(original_size, incoming_keys.size()))
-					truncate(original_size);
-				else
-					clear();
-				throw;
-			}
-			return;
-		}
-
-		std::vector<Key> merged_keys;
-		std::vector<Mapped> merged_values;
-		merged_keys.reserve((std::max)(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
-		merged_values.reserve((std::max)(size() + incoming_values.size(), _values.capacity()));
-
-		auto append_existing = [&](size_type index) {
-			merged_keys.emplace_back(std::move(_keys[index]));
-			merged_values.emplace_back(std::move(_values[index]));
-		};
-		auto append_incoming = [&](size_type index) {
-			if (merged_keys.empty() || _compare(merged_keys.back(), incoming_keys[index])) {
-				merged_keys.emplace_back(std::move(incoming_keys[index]));
-				merged_values.emplace_back(std::move(incoming_values[index]));
-			}
-		};
-
-		auto incoming_index = size_type{ 0 };
-
-		// Everything up to the first existing entry is settled before that entry moves: until then, a throw leaves the container unchanged
-		while (incoming_index < incoming_keys.size() && _compare(incoming_keys[incoming_index], _keys.front()))
-			append_incoming(incoming_index++);
-		if (incoming_index < incoming_keys.size() && !_compare(_keys.front(), incoming_keys[incoming_index])) // A collision: the existing entry wins
-			++incoming_index;
-
-		try {
-			auto existing_index = size_type{ 0 };
-			append_existing(existing_index++);
-			while (existing_index < size() && incoming_index < incoming_keys.size()) {
-				if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
-					append_existing(existing_index++);
-				} else if (_compare(incoming_keys[incoming_index], _keys[existing_index])) {
-					append_incoming(incoming_index++);
-				} else {
-					append_existing(existing_index++);
-					++incoming_index;
-				}
-			}
-			while (existing_index < size())
-				append_existing(existing_index++);
-			while (incoming_index < incoming_keys.size())
-				append_incoming(incoming_index++);
-		} catch (...) {
-			clear();
-			throw;
-		}
-
-		_keys = std::move(merged_keys);
-		_values = std::move(merged_values);
-	}
-
-	// Keeps the first of each group of equivalent keys, considering only [from, size())
-	void deduplicate_sorted(std::vector<Key>& keys, std::vector<Mapped>& values, size_type from = 0) const
-	{
-		assert(keys.size() == values.size());
-		auto unique_size = from;
-		for (size_type index = from; index < keys.size(); ++index) {
-			if (unique_size != from && !_compare(keys[unique_size - 1], keys[index]))
-				continue;
-			if (unique_size != index) {
-				keys[unique_size] = std::move(keys[index]);
-				values[unique_size] = std::move(values[index]);
-			}
-			++unique_size;
-		}
-		keys.erase(keys.begin() + static_cast<difference_type>(unique_size), keys.end());
-		values.erase(values.begin() + static_cast<difference_type>(unique_size), values.end());
-	}
-
-	// Stable: deduplication then keeps the earliest of several equivalent appended keys
-	void sort_indices_by_key(std::vector<size_type>& indices) const
-	{
-		std::stable_sort(indices.begin(), indices.end(), [this](size_type left, size_type right) { return _compare(_keys[left], _keys[right]); });
-	}
-
-	// Sorts and deduplicates [from, size()) in place, leaving anything before it untouched
-	// Requires every key at or after from to be greater than the one before it, so no duplicate straddles the boundary
-	// order is indexed relative to from but stores absolute indices: order[j] names the element belonging at from + j
-	void sort_and_deduplicate(size_type from)
-	{
-		std::vector<size_type> order(size() - from);
-		for (size_type index = 0; index < order.size(); ++index)
-			order[index] = from + index;
-		sort_indices_by_key(order);
-
-		for (size_type start = 0; start < order.size(); ++start) {
-			if (order[start] == from + start)
-				continue;
-
-			Key key = std::move(_keys[from + start]);
-			Mapped value = std::move(_values[from + start]);
-			auto destination = start;
-			for (;;) {
-				const auto source = order[destination];
-				order[destination] = from + destination;
-				if (source == from + start) {
-					_keys[from + destination] = std::move(key);
-					_values[from + destination] = std::move(value);
-					break;
-				}
-				_keys[from + destination] = std::move(_keys[source]);
-				_values[from + destination] = std::move(_values[source]);
-				destination = source - from;
-			}
-		}
-
-		deduplicate_sorted(_keys, _values, from);
-	}
-
-	std::vector<Key> _keys;
-	std::vector<Mapped> _values;
-	NO_UNIQUE_ADDRESS Compare _compare{};
-	// The number of entries from before begin_batch(): only these are ordered until the batch ends
-	size_type _batch_start = no_batch;
 };
 
 // Compare defaults to the class's transparent std::less<>, not to std::map's std::less<key>: deduction keeps heterogeneous lookup
@@ -1214,8 +1375,10 @@ template <typename Key, typename Mapped, typename Compare = std::less<>>
 flat_map(std::initializer_list<std::pair<Key, Mapped>>, Compare = Compare()) -> flat_map<Key, Mapped, Compare>;
 
 template <typename Key, typename Compare = std::less<>>
-class flat_set
+class flat_set : public FlatContainerInternal::flat_container_base<Key, Compare, FlatContainerInternal::key_storage<Key>>
 {
+	using base = FlatContainerInternal::flat_container_base<Key, Compare, FlatContainerInternal::key_storage<Key>>;
+
 	static_assert(!std::is_same_v<Key, bool>, "flat_set: bool keys are not supported, std::vector<bool> stores no bool that a key reference could refer to");
 
 public:
@@ -1223,8 +1386,8 @@ public:
 	using value_type = Key;
 	using key_compare = Compare;
 	using value_compare = Compare;
-	using size_type = typename std::vector<Key>::size_type;
-	using difference_type = typename std::vector<Key>::difference_type;
+	using size_type = typename base::size_type;
+	using difference_type = typename base::difference_type;
 	using reference = const Key&;
 	using const_reference = const Key&;
 	using const_iterator = typename std::vector<Key>::const_iterator;
@@ -1233,58 +1396,38 @@ public:
 	using reverse_iterator = const_reverse_iterator;
 
 	flat_set() = default;
-	flat_set(const flat_set&) = default;
-
-	// The comparator moves too: other needs a new one if a moved-from comparator does not work, as with std::function
-	flat_set(flat_set&& other) noexcept(std::is_nothrow_move_constructible_v<Compare>)
-		: _keys(std::move(other._keys)), _compare(std::move(other._compare)), _batch_start(std::exchange(other._batch_start, no_batch)) {}
-
-	flat_set& operator=(const flat_set& other) requires std::is_copy_assignable_v<Compare>
-	{
-		_compare = other._compare;
-		clear_on_throw([&] {
-			_keys = other._keys;
-		});
-		_batch_start = other._batch_start;
-		return *this;
-	}
-
-	flat_set& operator=(flat_set&& other) noexcept(std::is_nothrow_move_assignable_v<Compare>) requires std::is_move_assignable_v<Compare>
-	{
-		if (this != &other) {
-			_compare = std::move(other._compare);
-			_keys = std::move(other._keys);
-			_batch_start = other._batch_start;
-			other.clear();
-		}
-		return *this;
-	}
-
-	~flat_set() = default;
-
-	explicit flat_set(Compare compare): _compare(std::move(compare)) {}
+	explicit flat_set(Compare compare): base(std::move(compare)) {}
 
 	template <FlatContainerInternal::Iterator InputIterator>
-	flat_set(InputIterator first, InputIterator last, Compare compare = {}): _compare(std::move(compare)) { insert(first, last); }
+	flat_set(InputIterator first, InputIterator last, Compare compare = {}): base(std::move(compare)) { insert(first, last); }
 
-	flat_set(std::initializer_list<Key> values, Compare compare = {}): _compare(std::move(compare)) { insert(values); }
+	flat_set(std::initializer_list<Key> values, Compare compare = {}): base(std::move(compare)) { insert(values); }
 
 	// Adopts the vector untouched: the caller's ordering and uniqueness are asserted, never established
-	flat_set(sorted_unique_t, std::vector<Key> keys, Compare compare = {}): _keys(std::move(keys)), _compare(std::move(compare))
+	flat_set(sorted_unique_t, std::vector<Key> keys, Compare compare = {}): base({ std::move(keys) }, std::move(compare))
 	{
 		assert(FlatContainerInternal::sorted_and_unique(_keys, _compare));
 	}
 
 	// Sorts and deduplicates in place: the keys never leave the vector handed in
-	explicit flat_set(std::vector<Key> keys, Compare compare = {}): _keys(std::move(keys)), _compare(std::move(compare))
+	explicit flat_set(std::vector<Key> keys, Compare compare = {}): base({ std::move(keys) }, std::move(compare))
 	{
 		merge_appended_tail(0);
 	}
 
-	[[nodiscard]] bool empty() const noexcept { return _keys.empty(); }
-	[[nodiscard]] size_type size() const noexcept { return _keys.size(); }
-	[[nodiscard]] bool batch_open() const noexcept { return _batch_start != no_batch; }
-	[[nodiscard]] const Compare& key_comp() const noexcept { return _compare; }
+	using base::empty;
+	using base::size;
+	using base::batch_open;
+	using base::key_comp;
+	using base::clear;
+	using base::reserve;
+	using base::shrink_to_fit;
+	using base::contains;
+	using base::count;
+	using base::begin_batch;
+	using base::end_batch;
+	using base::abort_batch;
+
 	[[nodiscard]] const Compare& value_comp() const noexcept { return _compare; }
 
 	// Constrained so equality_comparable reports false rather than the body failing on use
@@ -1348,30 +1491,9 @@ public:
 
 	// Consumes other entirely: a colliding key is dropped, not left behind as std::set::merge leaves it
 	// Keys already here win a collision, as they do when a batch ends
-	void merge(flat_set&& other)
-	{
-		assert(this != &other);
-		assert_not_batching();
-		other.assert_not_batching();
-		assert(FlatContainerInternal::sorted_and_unique(other._keys, _compare));
-		// Emptying other up front keeps it empty even when the merge throws partway through moving the keys out
-		merge_sorted(std::move(other).extract());
-	}
+	void merge(flat_set&& other) { base::merge_with(std::move(other)); }
 
-	// Ends an open batch as well
-	void clear() noexcept { _keys.clear(); _batch_start = no_batch; }
-	void reserve(size_type count) { relocate([&] { _keys.reserve(count); }); }
-	void shrink_to_fit() { assert_not_batching(); relocate([&] { _keys.shrink_to_fit(); }); }
-
-	// An open batch survives: _batch_start travels with the vector it indexes into
-	void swap(flat_set& other) noexcept(std::is_nothrow_swappable_v<Compare>)
-	{
-		using std::swap;
-		swap(_compare, other._compare); // First: only this can throw
-		_keys.swap(other._keys);
-		std::swap(_batch_start, other._batch_start);
-	}
-
+	void swap(flat_set& other) noexcept(std::is_nothrow_swappable_v<Compare>) { base::swap_with(other); }
 	friend void swap(flat_set& left, flat_set& right) noexcept(noexcept(left.swap(right))) { left.swap(right); }
 
 	template <typename Query = Key>
@@ -1379,16 +1501,6 @@ public:
 	{
 		const auto index = find_index(key);
 		return _keys.begin() + static_cast<difference_type>(index);
-	}
-
-	template <typename Query = Key>
-	[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
-
-	template <typename Query = Key>
-	[[nodiscard]] size_type count(const Query& key) const
-	{
-		const auto [first, last] = equal_range_indices(key);
-		return last - first;
 	}
 
 	template <typename Query = Key>
@@ -1466,63 +1578,21 @@ public:
 		return erased_count;
 	}
 
-	// Compacts the vector in a single pass: erasing one at a time relocates the tail once per removal
 	// The predicate takes a const key, so it can read but not reorder
 	// It must not keep a reference to an entry it has already seen: kept entries move, and others are written over them, while it runs
 	template <typename Predicate>
 	friend size_type erase_if(flat_set& container, Predicate predicate)
 	{
-		container.assert_not_batching();
-
-		const auto original_size = container.size();
-		const auto rejected = [&](size_type index) { return static_cast<bool>(predicate(std::as_const(container._keys[index]))); };
-		const auto next_kept = [&](size_type index) {
-			while (index < original_size && rejected(index))
-				++index;
-			return index;
-		};
-
-		auto kept = size_type{ 0 };
-		while (kept < original_size && !rejected(kept))
-			++kept;
-
-		// Up to the first move, a throw from the predicate leaves every entry in place
-		auto index = next_kept(kept + 1);
-		try {
-			if constexpr (FlatContainerInternal::CheapToCopy<Key>) {
-				if (index < original_size) {
-					container._keys[kept] = std::move(container._keys[index]);
-					++kept;
-					++index;
-				}
-				// Moves the rejected entries too, for the next kept one to overwrite: when the matches follow no pattern, a branch is mispredicted
-				for (; index < original_size; ++index) {
-					const bool is_rejected = rejected(index);
-					container._keys[kept] = std::move(container._keys[index]);
-					kept += static_cast<size_type>(!is_rejected);
-				}
-			} else {
-				for (; index < original_size; index = next_kept(index + 1)) {
-					container._keys[kept] = std::move(container._keys[index]);
-					++kept;
-				}
-			}
-		} catch (...) {
-			container.clear();
-			throw;
-		}
-
-		container._keys.erase(container._keys.begin() + static_cast<difference_type>(kept), container._keys.end());
-		return original_size - kept;
+		return container.erase_entries_if(predicate);
 	}
 
 	template <FlatContainerInternal::Iterator InputIterator>
 	void insert_sorted(InputIterator first, InputIterator last)
 	{
 		assert_not_batching();
-		std::vector<Key> incoming_keys(first, last);
-		assert(std::is_sorted(incoming_keys.begin(), incoming_keys.end(), _compare));
-		merge_sorted(std::move(incoming_keys));
+		FlatContainerInternal::key_storage<Key> incoming{ std::vector<Key>(first, last) };
+		assert(std::is_sorted(incoming._keys.begin(), incoming._keys.end(), _compare));
+		merge_sorted(std::move(incoming));
 	}
 
 	template <typename KeyArgument = Key>
@@ -1540,15 +1610,6 @@ public:
 		}
 	}
 
-	// Ordered operations and iteration are invalid until the batch ends: only the prefix before it stays sorted
-	// Three ways out: end_batch() merges the appended tail, abort_batch() discards it, clear() discards everything
-	// A batch left open silently breaks lookups wherever the asserts are compiled out: the appended keys are unsorted
-	void begin_batch()
-	{
-		assert_not_batching();
-		_batch_start = size();
-	}
-
 	template <typename KeyArgument = Key>
 	void append_unsorted(KeyArgument&& key)
 	{
@@ -1556,83 +1617,22 @@ public:
 		append_key(std::forward<KeyArgument>(key));
 	}
 
-	// Existing entries win a key collision with the appended tail
-	// A throw before any existing entry has moved leaves the batch open: abort_batch() then restores the state from before begin_batch()
-	// A later throw clears the container, which ends the batch
-	void end_batch()
-	{
-		assert(batch_open());
-		assert(_batch_start <= size());
-		const auto batch_start = _batch_start;
-		_batch_start = no_batch;
-		try {
-			merge_appended_tail(batch_start);
-		} catch (...) {
-			if (batch_start <= size()) // False once cleared: the entries from before the batch are gone
-				_batch_start = batch_start;
-			throw;
-		}
-	}
-
-	// Restores exactly what begin_batch() saw: the appended tail is erased, everything older is kept
-	// The way out when an append throws or the caller gives up: end_batch() would commit the partial batch
-	void abort_batch()
-	{
-		assert(batch_open());
-		assert(_batch_start <= size());
-		_keys.erase(_keys.begin() + static_cast<difference_type>(_batch_start), _keys.end());
-		_batch_start = no_batch;
-	}
-
 private:
-	static constexpr size_type no_batch = (std::numeric_limits<size_type>::max)();
-
-	void assert_not_batching() const { assert(!batch_open()); }
-
-	// For an operation that moves existing entries: a throw from it would leave them unsorted or half moved
-	// Not for a loop: variables captured by reference would stay in memory instead of registers
-	template <typename Operation>
-	decltype(auto) clear_on_throw(Operation&& operation)
-	{
-		try {
-			return operation();
-		} catch (...) {
-			clear();
-			throw;
-		}
-	}
-
-	// For an operation in which only the moves of existing entries can throw
-	// Without a try block for the types that can't: MSVC doesn't inline a function that has one, not even with __forceinline
-	template <typename Operation>
-	decltype(auto) move_entries(Operation&& operation)
-	{
-		if constexpr (FlatContainerInternal::NothrowMovable<Key>)
-			return operation();
-		else
-			return clear_on_throw(operation);
-	}
-
-	// For an operation that may reallocate, without changing any entry
-	template <typename Operation>
-	void relocate(Operation&& operation)
-	{
-		if constexpr (FlatContainerInternal::RelocatesSafely<Key>)
-			operation();
-		else
-			clear_on_throw(operation);
-	}
-
-	void reserve_for_append(size_type count) { relocate([&] { _keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count)); }); }
-
-	// For the handler of a failed append: true when it can't have damaged any existing key
-	[[nodiscard]] bool existing_keys_intact(size_type original_size, size_type appended_count) const noexcept
-	{
-		if constexpr (FlatContainerInternal::NothrowMovable<Key>)
-			return true;
-		else
-			return _keys.capacity() - original_size >= appended_count; // Appended without reallocating
-	}
+	using base::_keys;
+	using base::_compare;
+	using base::assert_not_batching;
+	using base::clear_on_throw;
+	using base::move_entries;
+	using base::reserve_for_append;
+	using base::existing_entries_intact;
+	using base::lower_bound_index;
+	using base::upper_bound_index;
+	using base::find_index;
+	using base::find_or_insertion_index;
+	using base::equal_range_indices;
+	using base::erase_entries_if;
+	using base::merge_appended_tail;
+	using base::merge_sorted;
 
 	template <typename KeyArgument>
 	void insert_key(size_type index, KeyArgument&& key)
@@ -1643,7 +1643,7 @@ private:
 			try {
 				_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<KeyArgument>(key));
 			} catch (...) {
-				if (index != size() || !(FlatContainerInternal::RelocatesSafely<Key> || existing_keys_intact(index, 1)))
+				if (index != size() || !(FlatContainerInternal::RelocatesSafely<Key> || existing_entries_intact(index, 1)))
 					clear();
 				throw;
 			}
@@ -1659,175 +1659,12 @@ private:
 			try {
 				_keys.emplace_back(std::forward<KeyArgument>(key));
 			} catch (...) {
-				if (!existing_keys_intact(size(), 1))
+				if (!existing_entries_intact(size(), 1))
 					clear();
 				throw;
 			}
 		}
 	}
-
-	template <typename Query>
-	using search_type = FlatContainerInternal::search_type<Key, Compare, Query>;
-
-	template <typename Query>
-	[[nodiscard]] size_type lower_bound_index(const Query& query) const
-	{
-		assert_not_batching();
-		const search_type<Query>& key = query;
-		return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
-			[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
-	}
-
-	template <typename Query>
-	[[nodiscard]] size_type upper_bound_index(const Query& query) const
-	{
-		assert_not_batching();
-		const search_type<Query>& key = query;
-		return static_cast<size_type>(std::upper_bound(_keys.begin(), _keys.end(), key,
-			[this](const auto& searched_key, const Key& stored_key) { return FlatContainerInternal::ordered_before(_compare, searched_key, stored_key); }) - _keys.begin());
-	}
-
-	// Requires index to be at or after the key's lower bound, so only one direction is left to compare
-	template <typename SearchedKey>
-	[[nodiscard]] bool matches_at(size_type index, const SearchedKey& key) const
-	{
-		return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
-	}
-
-	template <typename Query>
-	[[nodiscard]] size_type find_index(const Query& query) const
-	{
-		const search_type<Query>& key = query;
-		const auto index = lower_bound_index(key);
-		return matches_at(index, key) ? index : size();
-	}
-
-	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& query) const
-	{
-		const search_type<Query>& key = query;
-		const auto index = lower_bound_index(key);
-		return { matches_at(index, key) ? index : size(), index };
-	}
-
-	// A transparent comparator can match one query to several adjacent keys
-	// Linear in the number of matches: there is usually at most one, and a second binary search would cost more
-	template <typename Query>
-	[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
-	{
-		const search_type<Query>& key = query;
-		const auto first = lower_bound_index(key);
-		auto last = first;
-		if constexpr (std::same_as<search_type<Query>, Key>) {
-			if (matches_at(first, key))
-				++last;
-		} else {
-			while (matches_at(last, key))
-				++last;
-		}
-		return { first, last };
-	}
-
-	// Keeps the first of each group of equivalent keys, considering only [from, size())
-	void deduplicate_sorted(std::vector<Key>& keys, size_type from = 0) const
-	{
-		keys.erase(std::unique(keys.begin() + static_cast<difference_type>(from), keys.end(),
-			[this](const Key& left, const Key& right) { return !_compare(left, right); }), keys.end());
-	}
-
-	// Never touches _batch_start: end_batch() owns that transition, including restoring it when this throws
-	void merge_appended_tail(size_type batch_start)
-	{
-		if (batch_start == size()) // Nothing was appended, so there is no tail to place
-			return;
-
-		// Stable: deduplication then keeps the earliest of several equivalent appended keys
-		std::stable_sort(_keys.begin() + static_cast<difference_type>(batch_start), _keys.end(), _compare);
-
-		// The tail is sorted by now, so its smallest key sits at batch_start and one comparison settles the whole question
-		// Deduplicating it where it lies is then the whole job: nothing before it moves, and no temporary is built
-		if (batch_start == 0 || _compare(_keys[batch_start - 1], _keys[batch_start])) {
-			deduplicate_sorted(_keys, batch_start);
-			return;
-		}
-
-		std::vector<Key> incoming_keys(std::make_move_iterator(_keys.begin() + static_cast<difference_type>(batch_start)), std::make_move_iterator(_keys.end()));
-		_keys.erase(_keys.begin() + static_cast<difference_type>(batch_start), _keys.end());
-		merge_sorted(std::move(incoming_keys));
-	}
-
-	void merge_sorted(std::vector<Key>&& incoming_keys)
-	{
-		if (incoming_keys.empty())
-			return;
-		if (empty()) {
-			deduplicate_sorted(incoming_keys);
-			_keys = std::move(incoming_keys);
-			return;
-		}
-
-		// Everything incoming sorts past the last existing key, so no existing entry moves and none can collide
-		// Deduplication runs after the test: it never changes front(), and the merge path below deduplicates as it goes
-		if (_compare(_keys.back(), incoming_keys.front())) {
-			deduplicate_sorted(incoming_keys);
-			const auto original_size = size();
-			try {
-				_keys.insert(_keys.end(), std::make_move_iterator(incoming_keys.begin()), std::make_move_iterator(incoming_keys.end()));
-			} catch (...) {
-				if (existing_keys_intact(original_size, incoming_keys.size()))
-					_keys.erase(_keys.begin() + static_cast<difference_type>(original_size), _keys.end());
-				else
-					clear();
-				throw;
-			}
-			return;
-		}
-
-		std::vector<Key> merged_keys;
-		merged_keys.reserve((std::max)(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
-
-		auto append_incoming = [&](size_type index) {
-			if (merged_keys.empty() || _compare(merged_keys.back(), incoming_keys[index]))
-				merged_keys.emplace_back(std::move(incoming_keys[index]));
-		};
-
-		auto incoming_index = size_type{ 0 };
-
-		// Everything up to the first existing entry is settled before that entry moves: until then, a throw leaves the container unchanged
-		while (incoming_index < incoming_keys.size() && _compare(incoming_keys[incoming_index], _keys.front()))
-			append_incoming(incoming_index++);
-		if (incoming_index < incoming_keys.size() && !_compare(_keys.front(), incoming_keys[incoming_index])) // A collision: the existing entry wins
-			++incoming_index;
-
-		try {
-			auto existing_index = size_type{ 0 };
-			merged_keys.emplace_back(std::move(_keys[existing_index++]));
-			while (existing_index < size() && incoming_index < incoming_keys.size()) {
-				if (_compare(_keys[existing_index], incoming_keys[incoming_index])) {
-					merged_keys.emplace_back(std::move(_keys[existing_index++]));
-				} else if (_compare(incoming_keys[incoming_index], _keys[existing_index])) {
-					append_incoming(incoming_index++);
-				} else {
-					merged_keys.emplace_back(std::move(_keys[existing_index++]));
-					++incoming_index;
-				}
-			}
-			while (existing_index < size())
-				merged_keys.emplace_back(std::move(_keys[existing_index++]));
-			while (incoming_index < incoming_keys.size())
-				append_incoming(incoming_index++);
-		} catch (...) {
-			clear();
-			throw;
-		}
-
-		_keys = std::move(merged_keys);
-	}
-
-	std::vector<Key> _keys;
-	NO_UNIQUE_ADDRESS Compare _compare{};
-	// The number of entries from before begin_batch(): only these are ordered until the batch ends
-	size_type _batch_start = no_batch;
 };
 
 // Compare defaults to the class's transparent std::less<>, not to std::set's std::less<key>: deduction keeps heterogeneous lookup
