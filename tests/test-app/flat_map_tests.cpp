@@ -187,6 +187,123 @@ namespace {
 		bool operator()(int left, const std::pair<int, int>& right) const { return left < right.first; }
 	};
 
+	struct armed_failure {};
+
+	// One countdown for every comparison, copy, move and predicate call of the armed types, so that each can be made the one that throws
+	struct throw_countdown
+	{
+		static inline int operations_left = -1; // Negative: disarmed
+
+		static void tick()
+		{
+			if (operations_left >= 0 && operations_left-- == 0)
+				throw armed_failure{};
+		}
+	};
+
+	// Without a copy constructor, std::vector gives no guarantee when relocating an element throws
+	template <bool Copyable>
+	struct armed_value
+	{
+		static constexpr int moved_from = -1;
+
+		armed_value(int value): value(value) {}
+
+		armed_value(const armed_value& other) requires Copyable { throw_countdown::tick(); value = other.value; }
+		armed_value(armed_value&& other) { throw_countdown::tick(); value = std::exchange(other.value, moved_from); }
+		armed_value& operator=(const armed_value& other) requires Copyable { throw_countdown::tick(); value = other.value; return *this; }
+		armed_value& operator=(armed_value&& other) { throw_countdown::tick(); value = std::exchange(other.value, moved_from); return *this; }
+
+		int value = moved_from;
+	};
+
+	struct armed_less
+	{
+		template <bool Copyable>
+		bool operator()(const armed_value<Copyable>& left, const armed_value<Copyable>& right) const
+		{
+			throw_countdown::tick();
+			return left.value < right.value;
+		}
+	};
+
+	struct unswappable_less
+	{
+		bool descending = false;
+
+		bool operator()(int left, int right) const { return descending ? left > right : left < right; }
+		friend void swap(unswappable_less&, unswappable_less&) { throw armed_failure{}; }
+	};
+
+	template <bool Copyable>
+	[[nodiscard]] std::vector<int> plain_values(const std::vector<armed_value<Copyable>>& armed)
+	{
+		std::vector<int> plain;
+		for (const auto& element : armed)
+			plain.push_back(element.value);
+		return plain;
+	}
+
+	template <bool Copyable>
+	[[nodiscard]] auto contents(const flat_map<armed_value<Copyable>, armed_value<Copyable>, armed_less>& map)
+	{
+		return std::pair{ plain_values(map.keys()), plain_values(map.values()) };
+	}
+
+	template <bool Copyable>
+	[[nodiscard]] auto contents(const flat_set<armed_value<Copyable>, armed_less>& set) { return plain_values(set.keys()); }
+
+	// Repeats the operation on a fresh container, making its first, second, third... step throw, until it completes
+	template <typename MakeContainer, typename Operation>
+	void check_every_throw_point(MakeContainer make_container, Operation operation)
+	{
+		for (int throw_point = 0;; ++throw_point) {
+			auto container = make_container();
+			const auto before = contents(container);
+
+			bool completed = true;
+			throw_countdown::operations_left = throw_point;
+			try {
+				operation(container);
+			} catch (const armed_failure&) {
+				completed = false;
+			}
+			throw_countdown::operations_left = -1;
+
+			if (completed) {
+				CHECK(throw_point > 0);
+				return;
+			}
+
+			CAPTURE(throw_point);
+			REQUIRE_FALSE(container.batch_open());
+			if (!container.empty())
+				REQUIRE(contents(container) == before);
+
+			// Still in working order
+			if constexpr (requires { container.values(); }) {
+				REQUIRE(container.values().size() == container.size());
+				REQUIRE(container.try_emplace(100, 1000).second);
+				REQUIRE(container.at(100).value == 1000);
+			} else {
+				REQUIRE(container.insert(100).second);
+				REQUIRE(container.contains(100));
+			}
+		}
+	}
+
+	template <typename Container>
+	void end_batch_or_abort(Container& container)
+	{
+		try {
+			container.end_batch();
+		} catch (const armed_failure&) {
+			if (container.batch_open())
+				container.abort_batch();
+			throw;
+		}
+	}
+
 	// Parameterized on the container so the call stays dependent: MSVC diagnoses a ref-qualifier mismatch on a
 	// concrete type eagerly, instead of letting the requires-expression report false
 	template <typename Container>
@@ -2423,4 +2540,283 @@ TEST_CASE("flat containers merge another container of the same type", "[flat-map
 		adopting.merge(std::move(donor));
 		CHECK((adopting.keys() == std::vector<int>{ 5, 6 }));
 	}
+}
+
+TEMPLATE_TEST_CASE("flat_map is unchanged or empty after any throw", "[flat-map]", armed_value<true>, armed_value<false>)
+{
+	using value = TestType;
+	using map_type = flat_map<value, value, armed_less>;
+
+	const bool spare_capacity = GENERATE(true, false);
+	CAPTURE(spare_capacity);
+	const auto make_map = [&] {
+		map_type map;
+		for (const int key : { 2, 4, 6, 8 })
+			map.try_emplace(key, key * 10);
+		if (spare_capacity)
+			map.reserve(20);
+		else
+			map.shrink_to_fit();
+		return map;
+	};
+	const auto check = [&](auto operation) { check_every_throw_point(make_map, operation); };
+
+	SECTION("single insertion")
+	{
+		check([](map_type& map) { map.try_emplace(1, 10); });
+		check([](map_type& map) { map.try_emplace(5, 50); });
+		check([](map_type& map) { map.try_emplace(9, 90); });
+		check([](map_type& map) { (void)map.append_sorted_unique(9, 90); });
+	}
+
+	SECTION("range insertion")
+	{
+		const std::vector<std::pair<int, int>> interleaved{ { 7, 70 }, { 1, 10 }, { 4, 0 }, { 9, 90 }, { 1, 0 }, { 3, 30 } };
+		const std::vector<std::pair<int, int>> past_the_end{ { 11, 110 }, { 9, 90 }, { 10, 100 }, { 9, 0 } };
+		const std::vector<std::pair<int, int>> sorted{ { 1, 10 }, { 4, 0 }, { 5, 50 }, { 9, 90 } };
+		check([&](map_type& map) { map.insert(interleaved.begin(), interleaved.end()); });
+		check([&](map_type& map) { map.insert(past_the_end.begin(), past_the_end.end()); });
+		check([&](map_type& map) { map.insert_sorted(sorted.begin(), sorted.end()); });
+	}
+
+	SECTION("batch")
+	{
+		check([](map_type& map) {
+			const int throw_point = std::exchange(throw_countdown::operations_left, -1);
+			map.begin_batch();
+			for (const int key : { 7, 1, 4, 9, 1 })
+				map.append_unsorted(key, key * 10);
+			throw_countdown::operations_left = throw_point;
+			end_batch_or_abort(map);
+		});
+	}
+
+	SECTION("merge and replace")
+	{
+		check([](map_type& map) {
+			map_type source;
+			const int throw_point = std::exchange(throw_countdown::operations_left, -1);
+			for (const int key : { 1, 4, 5, 9 })
+				source.try_emplace(key, 0);
+			throw_countdown::operations_left = throw_point;
+			map.merge(std::move(source));
+		});
+		check([](map_type& map) {
+			std::vector<value> keys, values;
+			const int throw_point = std::exchange(throw_countdown::operations_left, -1);
+			for (const int key : { 5, 1, 9, 5, 3 }) {
+				keys.emplace_back(key);
+				values.emplace_back(key);
+			}
+			throw_countdown::operations_left = throw_point;
+			map.replace(std::move(keys), std::move(values));
+		});
+	}
+
+	SECTION("erasure")
+	{
+		check([](map_type& map) { map.erase(map.begin() + 1); });
+		check([](map_type& map) { map.erase(map.begin(), map.begin() + 2); });
+		check([](map_type& map) { map.erase(4); });
+		check([](map_type& map) {
+			erase_if(map, [](const auto& entry) { throw_countdown::tick(); return entry.first.value == 2 || entry.first.value == 6; });
+		});
+	}
+
+	SECTION("copy assignment")
+	{
+		if constexpr (std::is_copy_constructible_v<value>) {
+			const map_type source = [] {
+				map_type map;
+				for (const int key : { 1, 3, 5 })
+					map.try_emplace(key, 0);
+				return map;
+			}();
+			check([&](map_type& map) { map = source; });
+		}
+	}
+}
+
+TEMPLATE_TEST_CASE("flat_set is unchanged or empty after any throw", "[flat-set]", armed_value<true>, armed_value<false>)
+{
+	using value = TestType;
+	using set_type = flat_set<value, armed_less>;
+
+	const bool spare_capacity = GENERATE(true, false);
+	CAPTURE(spare_capacity);
+	const auto make_set = [&] {
+		set_type set;
+		for (const int key : { 2, 4, 6, 8 })
+			set.insert(key);
+		if (spare_capacity)
+			set.reserve(20);
+		else
+			set.shrink_to_fit();
+		return set;
+	};
+	const auto check = [&](auto operation) { check_every_throw_point(make_set, operation); };
+
+	SECTION("insertion")
+	{
+		const std::vector<int> interleaved{ 7, 1, 4, 9, 1, 3 };
+		const std::vector<int> past_the_end{ 11, 9, 10, 9 };
+		const std::vector<int> sorted{ 1, 4, 5, 9 };
+		check([](set_type& set) { set.insert(1); });
+		check([](set_type& set) { set.insert(5); });
+		check([](set_type& set) { set.insert(9); });
+		check([](set_type& set) { (void)set.append_sorted_unique(9); });
+		check([&](set_type& set) { set.insert(interleaved.begin(), interleaved.end()); });
+		check([&](set_type& set) { set.insert(past_the_end.begin(), past_the_end.end()); });
+		check([&](set_type& set) { set.insert_sorted(sorted.begin(), sorted.end()); });
+	}
+
+	SECTION("merge and replace")
+	{
+		check([](set_type& set) {
+			set_type source;
+			const int throw_point = std::exchange(throw_countdown::operations_left, -1);
+			for (const int key : { 1, 4, 5, 9 })
+				source.insert(key);
+			throw_countdown::operations_left = throw_point;
+			set.merge(std::move(source));
+		});
+		check([](set_type& set) {
+			std::vector<value> keys;
+			const int throw_point = std::exchange(throw_countdown::operations_left, -1);
+			for (const int key : { 5, 1, 9, 5, 3 })
+				keys.emplace_back(key);
+			throw_countdown::operations_left = throw_point;
+			set.replace(std::move(keys));
+		});
+	}
+
+	SECTION("erasure")
+	{
+		check([](set_type& set) { set.erase(set.begin() + 1); });
+		check([](set_type& set) { set.erase(set.begin(), set.begin() + 2); });
+		check([](set_type& set) {
+			erase_if(set, [](const auto& key) { throw_countdown::tick(); return key.value == 2 || key.value == 6; });
+		});
+	}
+}
+
+TEST_CASE("flat containers keep their entries when nothing has moved before the throw", "[flat-map][flat-set]")
+{
+	struct failure {};
+
+	flat_map<int, int> map{ { 1, 10 }, { 2, 20 }, { 3, 30 } };
+	flat_set<int> set{ 1, 2, 3 };
+
+	// The first entry is rejected, but nothing is written over it before the predicate throws
+	const auto reject_first_then_throw = [](int key) { return key == 1 ? true : throw failure{}; };
+	CHECK_THROWS_AS(erase_if(map, [&](const auto& entry) { return reject_first_then_throw(entry.first); }), failure);
+	CHECK_THROWS_AS(erase_if(set, reject_first_then_throw), failure);
+	CHECK((map.keys() == std::vector<int>{ 1, 2, 3 }));
+	CHECK((map.values() == std::vector<int>{ 10, 20, 30 }));
+	CHECK((set.keys() == std::vector<int>{ 1, 2, 3 }));
+}
+
+TEST_CASE("flat containers keep their entries and comparators when swapping the comparators throws", "[flat-map][flat-set]")
+{
+	flat_map<int, int, unswappable_less> ascending_map{ { { 1, 10 }, { 2, 20 } }, unswappable_less{ false } };
+	flat_map<int, int, unswappable_less> descending_map{ { { 3, 30 }, { 4, 40 } }, unswappable_less{ true } };
+	CHECK_THROWS_AS(ascending_map.swap(descending_map), armed_failure);
+	CHECK((ascending_map.keys() == std::vector<int>{ 1, 2 }));
+	CHECK((descending_map.keys() == std::vector<int>{ 4, 3 }));
+
+	flat_set<int, unswappable_less> ascending_set{ { 1, 2 }, unswappable_less{ false } };
+	flat_set<int, unswappable_less> descending_set{ { 3, 4 }, unswappable_less{ true } };
+	CHECK_THROWS_AS(ascending_set.swap(descending_set), armed_failure);
+	CHECK((ascending_set.keys() == std::vector<int>{ 1, 2 }));
+	CHECK((descending_set.keys() == std::vector<int>{ 4, 3 }));
+}
+
+TEST_CASE("flat containers erase by a predicate whose result converts to bool only explicitly", "[flat-map][flat-set]")
+{
+	struct verdict
+	{
+		bool reject;
+		explicit operator bool() const { return reject; }
+	};
+
+	flat_map<int, int> map{ { 1, 10 }, { 2, 20 }, { 3, 30 } };
+	flat_set<int> set{ 1, 2, 3 };
+	CHECK(erase_if(map, [](const auto& entry) { return verdict{ entry.first == 2 }; }) == 1);
+	CHECK(erase_if(set, [](int key) { return verdict{ key == 2 }; }) == 1);
+	CHECK((map.keys() == std::vector<int>{ 1, 3 }));
+	CHECK((set.keys() == std::vector<int>{ 1, 3 }));
+}
+
+TEST_CASE("flat containers can be used again after a move", "[flat-map][flat-set]")
+{
+	static_assert(std::is_nothrow_move_constructible_v<flat_map<int, std::string>> && std::is_nothrow_move_assignable_v<flat_map<int, std::string>>);
+	static_assert(std::is_nothrow_move_constructible_v<flat_set<std::string>> && std::is_nothrow_move_assignable_v<flat_set<std::string>>);
+
+	SECTION("an open batch moves along and closes in the source")
+	{
+		flat_map<int, int> source{ { 3, 30 } };
+		source.begin_batch();
+		source.append_unsorted(1, 10);
+
+		flat_map<int, int> constructed = std::move(source);
+		CHECK_FALSE(source.batch_open());
+		CHECK(source.empty());
+		CHECK(source.try_emplace(5, 50).second);
+
+		flat_map<int, int> assigned{ { 7, 70 } };
+		assigned = std::move(constructed);
+		CHECK_FALSE(constructed.batch_open());
+		CHECK(constructed.empty());
+		REQUIRE(assigned.batch_open());
+		assigned.end_batch();
+		CHECK((assigned.keys() == std::vector<int>{ 1, 3 }));
+
+		flat_set<int> source_set{ 3 };
+		source_set.begin_batch();
+		source_set.append_unsorted(1);
+		flat_set<int> moved_set = std::move(source_set);
+		CHECK_FALSE(source_set.batch_open());
+		CHECK(source_set.insert(5).second);
+		REQUIRE(moved_set.batch_open());
+		moved_set.end_batch();
+		CHECK((moved_set.keys() == std::vector<int>{ 1, 3 }));
+	}
+
+	SECTION("the source works again once it is assigned a new comparator")
+	{
+		using comparator = std::function<bool(int, int)>;
+		static_assert(std::is_nothrow_move_constructible_v<flat_map<int, int, comparator>> == std::is_nothrow_move_constructible_v<comparator>);
+
+		flat_map<int, int, comparator> source{ { { 1, 10 }, { 2, 20 } }, std::greater<int>{} };
+		const flat_map<int, int, comparator> moved = std::move(source);
+		CHECK((moved.keys() == std::vector<int>{ 2, 1 }));
+
+		source = flat_map<int, int, comparator>(std::less<int>{});
+		source.insert({ { 4, 40 }, { 3, 30 } });
+		CHECK((source.keys() == std::vector<int>{ 3, 4 }));
+	}
+
+	SECTION("a comparator that can't be assigned leaves the container without assignment")
+	{
+		int divisor = 10;
+		const auto by_remainder = [divisor](int left, int right) { return left % divisor < right % divisor; };
+		using map_type = flat_map<int, int, decltype(by_remainder)>;
+		static_assert(std::is_copy_constructible_v<map_type> && std::is_move_constructible_v<map_type>);
+		static_assert(!std::is_copy_assignable_v<map_type> && !std::is_move_assignable_v<map_type>);
+	}
+}
+
+TEST_CASE("flat_set::insert builds the key from any type that can construct it", "[flat-set]")
+{
+	flat_set<std::string> set;
+	CHECK(set.insert(std::string_view("two")).second);
+	CHECK(set.insert(std::string_view("one")).second);
+	CHECK_FALSE(set.insert(std::string_view("two")).second);
+	CHECK((set.keys() == std::vector<std::string>{ "one", "two" }));
+
+	// The argument refers to a part of a key that the insertion relocates
+	flat_set<std::string> relocated{ "xab" };
+	relocated.shrink_to_fit();
+	CHECK(relocated.insert(std::string_view(relocated.front()).substr(1)).second);
+	CHECK((relocated.keys() == std::vector<std::string>{ "ab", "xab" }));
 }
