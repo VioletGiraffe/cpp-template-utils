@@ -69,6 +69,10 @@ namespace FlatContainerInternal {
 	concept ConvertedBeforeInsertion = !std::convertible_to<const Argument*, const Key*>
 		&& (!Transparent<Compare> || (Number<Key> && Number<Argument>));
 
+	// For a type that is cheaper to copy than to test whether the copy is needed
+	template <typename T>
+	concept CheapToCopy = std::is_trivially_copyable_v<T> && sizeof(T) <= 2 * sizeof(void*);
+
 	template <typename T>
 	concept NothrowMovable = std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_assignable_v<T>;
 
@@ -657,6 +661,7 @@ public:
 
 	// Compacts both vectors in a single pass: erasing one at a time relocates the tail once per removal
 	// The predicate takes the same const proxy dereferencing an iterator yields, so it can read but not reorder
+	// It must not keep a reference to an entry it has already seen: kept entries move, and others are written over them, while it runs
 	template <typename Predicate>
 	friend size_type erase_if(flat_map& container, Predicate predicate)
 	{
@@ -677,10 +682,26 @@ public:
 		// Up to the first move, a throw from the predicate leaves every entry in place
 		auto index = next_kept(kept + 1);
 		try {
-			for (; index < original_size; index = next_kept(index + 1)) {
-				container._keys[kept] = std::move(container._keys[index]);
-				container._values[kept] = std::move(container._values[index]);
-				++kept;
+			if constexpr (FlatContainerInternal::CheapToCopy<Key> && FlatContainerInternal::CheapToCopy<Mapped>) {
+				if (index < original_size) {
+					container._keys[kept] = std::move(container._keys[index]);
+					container._values[kept] = std::move(container._values[index]);
+					++kept;
+					++index;
+				}
+				// Moves the rejected entries too, for the next kept one to overwrite: when the matches follow no pattern, a branch is mispredicted
+				for (; index < original_size; ++index) {
+					const bool is_rejected = rejected(index);
+					container._keys[kept] = std::move(container._keys[index]);
+					container._values[kept] = std::move(container._values[index]);
+					kept += static_cast<size_type>(!is_rejected);
+				}
+			} else {
+				for (; index < original_size; index = next_kept(index + 1)) {
+					container._keys[kept] = std::move(container._keys[index]);
+					container._values[kept] = std::move(container._values[index]);
+					++kept;
+				}
 			}
 		} catch (...) {
 			container.clear();
@@ -828,7 +849,7 @@ private:
 		// A value that is moved in can't be a key: keys are only exposed as const
 		constexpr bool value_may_refer_to_a_key = sizeof...(MappedArguments) != 0 && !value_is_moved_in;
 		// A small trivial value is always built: that is free, and cheaper than checking where the argument is stored
-		constexpr bool build_value = value_may_refer_to_a_key || (std::is_trivially_copyable_v<Mapped> && sizeof(Mapped) <= 2 * sizeof(void*));
+		constexpr bool build_value = value_may_refer_to_a_key || FlatContainerInternal::CheapToCopy<Mapped>;
 		// A copied key is built too: std::vector makes no promise when a copy constructor throws in the middle of it
 		constexpr bool build_key = value_may_refer_to_a_key || (std::same_as<std::remove_cvref_t<KeyArgument>, Key> && !std::same_as<KeyArgument, Key>);
 
@@ -1410,6 +1431,7 @@ public:
 
 	// Compacts the vector in a single pass: erasing one at a time relocates the tail once per removal
 	// The predicate takes a const key, so it can read but not reorder
+	// It must not keep a reference to an entry it has already seen: kept entries move, and others are written over them, while it runs
 	template <typename Predicate>
 	friend size_type erase_if(flat_set& container, Predicate predicate)
 	{
@@ -1430,9 +1452,23 @@ public:
 		// Up to the first move, a throw from the predicate leaves every entry in place
 		auto index = next_kept(kept + 1);
 		try {
-			for (; index < original_size; index = next_kept(index + 1)) {
-				container._keys[kept] = std::move(container._keys[index]);
-				++kept;
+			if constexpr (FlatContainerInternal::CheapToCopy<Key>) {
+				if (index < original_size) {
+					container._keys[kept] = std::move(container._keys[index]);
+					++kept;
+					++index;
+				}
+				// Moves the rejected entries too, for the next kept one to overwrite: when the matches follow no pattern, a branch is mispredicted
+				for (; index < original_size; ++index) {
+					const bool is_rejected = rejected(index);
+					container._keys[kept] = std::move(container._keys[index]);
+					kept += static_cast<size_type>(!is_rejected);
+				}
+			} else {
+				for (; index < original_size; index = next_kept(index + 1)) {
+					container._keys[kept] = std::move(container._keys[index]);
+					++kept;
+				}
 			}
 		} catch (...) {
 			container.clear();

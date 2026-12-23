@@ -2878,6 +2878,84 @@ TEST_CASE("flat containers keep their entries when nothing has moved before the 
 	CHECK((set.keys() == std::vector<int>{ 1, 2, 3 }));
 }
 
+// int and bool entries are small and trivially copyable: erase_if() has a loop of its own for them
+TEST_CASE("flat containers of small trivial types erase any combination of entries", "[flat-map][flat-set]")
+{
+	constexpr int entry_count = 8;
+	struct failure {};
+
+	std::vector<int> keys;
+	std::vector<int> values;
+	std::vector<bool> flags;
+	for (int key = 0; key < entry_count; ++key) {
+		keys.push_back(key);
+		values.push_back(key * 10);
+		flags.push_back(key % 3 == 0);
+	}
+
+	// Bit k of a pattern: the entry with key k is erased
+	for (unsigned pattern = 0; pattern < (1u << entry_count); ++pattern) {
+		const auto is_erased = [&](int key) { return ((pattern >> key) & 1u) != 0; };
+
+		std::vector<int> kept_keys;
+		std::vector<int> kept_values;
+		std::vector<bool> kept_flags;
+		for (int key = 0; key < entry_count; ++key) {
+			if (!is_erased(key)) {
+				kept_keys.push_back(key);
+				kept_values.push_back(key * 10);
+				kept_flags.push_back(key % 3 == 0);
+			}
+		}
+
+		CAPTURE(pattern);
+		const auto erased_count = keys.size() - kept_keys.size();
+		std::vector<int> seen_keys;
+
+		flat_map<int, int> map(sorted_unique, keys, values);
+		REQUIRE(erase_if(map, [&](const auto& entry) {
+			REQUIRE(entry.second == entry.first * 10);
+			seen_keys.push_back(entry.first);
+			return is_erased(entry.first);
+		}) == erased_count);
+		REQUIRE(seen_keys == keys);
+		REQUIRE(map.keys() == kept_keys);
+		REQUIRE(map.values() == kept_values);
+
+		flat_map<int, bool> flag_map(sorted_unique, keys, flags);
+		REQUIRE(erase_if(flag_map, [&](const auto& entry) { return is_erased(entry.first); }) == erased_count);
+		REQUIRE(flag_map.keys() == kept_keys);
+		REQUIRE(flag_map.values() == kept_flags);
+
+		seen_keys.clear();
+		flat_set<int> set(sorted_unique, keys);
+		REQUIRE(erase_if(set, [&](int key) { seen_keys.push_back(key); return is_erased(key); }) == erased_count);
+		REQUIRE(seen_keys == keys);
+		REQUIRE(set.keys() == kept_keys);
+
+		// A throw leaves everything in place until a kept entry has moved, and clears the container after that
+		for (int throwing_key = 0; throwing_key < entry_count; ++throwing_key) {
+			CAPTURE(throwing_key);
+			const auto throwing_predicate = [&](int key) { return key == throwing_key ? throw failure{} : is_erased(key); };
+			bool any_erased = false;
+			bool any_moved = false;
+			for (int key = 0; key < throwing_key; ++key) {
+				any_moved = any_moved || (any_erased && !is_erased(key));
+				any_erased = any_erased || is_erased(key);
+			}
+
+			flat_map<int, int> throwing_map(sorted_unique, keys, values);
+			REQUIRE_THROWS_AS(erase_if(throwing_map, [&](const auto& entry) { return throwing_predicate(entry.first); }), failure);
+			REQUIRE(throwing_map.keys() == (any_moved ? std::vector<int>{} : keys));
+			REQUIRE(throwing_map.values() == (any_moved ? std::vector<int>{} : values));
+
+			flat_set<int> throwing_set(sorted_unique, keys);
+			REQUIRE_THROWS_AS(erase_if(throwing_set, throwing_predicate), failure);
+			REQUIRE(throwing_set.keys() == (any_moved ? std::vector<int>{} : keys));
+		}
+	}
+}
+
 TEST_CASE("flat containers keep their entries and comparators when swapping the comparators throws", "[flat-map][flat-set]")
 {
 	flat_map<int, int, unswappable_less> ascending_map{ { { 1, 10 }, { 2, 20 } }, unswappable_less{ false } };

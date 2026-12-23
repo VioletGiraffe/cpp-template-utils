@@ -482,9 +482,8 @@ void benchmarkRangeIntoFilled()
 	}
 }
 
-// Every run erases the same entries, so the CPU may learn which ones, at the smaller sizes
-template <typename Container>
-void benchmarkEraseRandomHalf()
+template <typename Container, auto makePredicate>
+void benchmarkEraseIf()
 {
 	for (const size_t elementCount : bulkElementCounts)
 	{
@@ -495,17 +494,32 @@ void benchmarkEraseRandomHalf()
 			auto containers = copyPerRun(meter, original);
 
 			meter.measure([&containers](int run) {
-				return erase_if(containers[static_cast<size_t>(run)], [](const auto& entry) {
-					// The lowest bit of a key is random
-					if constexpr (Map<Container>)
-						return (valueOf(entry.first) & 1) != 0;
-					else
-						return (valueOf(entry) & 1) != 0;
-				});
+				return erase_if(containers[static_cast<size_t>(run)], makePredicate());
 			});
 		};
 	}
 }
+
+// Every run erases the same entries, so the CPU may learn which ones, at the smaller sizes
+[[nodiscard]] auto keyIsOdd()
+{
+	return [](const auto& entry) {
+		// The lowest bit of a key is random
+		if constexpr (requires { entry.first; })
+			return (valueOf(entry.first) & 1) != 0;
+		else
+			return (valueOf(entry) & 1) != 0;
+	};
+}
+
+// A regular pattern, which the CPU predicts
+[[nodiscard]] auto everyEighth()
+{
+	return [position = size_t{ 0 }](const auto&) mutable { return position++ % 8 == 0; };
+}
+
+template <typename Container> void benchmarkEraseRandomHalf() { benchmarkEraseIf<Container, keyIsOdd>(); }
+template <typename Container> void benchmarkEraseEveryEighth() { benchmarkEraseIf<Container, everyEighth>(); }
 
 template <typename Container>
 [[nodiscard]] std::vector<Entry<Container>> makeSortedEntries(size_t count)
@@ -689,6 +703,12 @@ TEST_CASE("Benchmark - flat bulk: erase_if random half", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(MAPS, benchmarkEraseRandomHalf);
 	RUN_FOR_EVERY_TYPE(SETS, benchmarkEraseRandomHalf);
+}
+
+TEST_CASE("Benchmark - flat bulk: erase_if every 8th", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(MAPS, benchmarkEraseEveryEighth);
+	RUN_FOR_EVERY_TYPE(SETS, benchmarkEraseEveryEighth);
 }
 
 TEST_CASE("Benchmark - flat bulk: small ranges at the end", "[!benchmark]")

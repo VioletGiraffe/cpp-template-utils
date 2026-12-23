@@ -160,7 +160,7 @@ The key and the value have the same type. "One of many" looks up in a random one
 | Erase an entry and insert it again | `int` | 2.2-4.5 | 2.1-2.8 | 0.24-1.4 | 1.3-4.7 | 0.86-1.2 | 0.06-0.44 |
 | | string | 1.2-1.3 | 0.52-1.1 | 0.03-0.19 | 0.93-1.9 | 0.28-0.75 | 0.01-0.09 |
 
-- `erase_if` of a random half is 11-21x faster than on `std::map` for `int`, 1.6-1.7x for strings.
+- `erase_if` is 6.2-40x faster than on `std::map` for `int`, 1.5-2.0x for strings.
 - `flat_set` against `std::set`: the same picture. Filling is relatively faster (1.4-9.8x from a range), erasing and inserting too (up to 5.7x for `int`).
 - A vector of pairs in no order, searched from the front, finds a present key faster up to about 128 `int` or 16 string entries.
 - Suits:
@@ -182,9 +182,18 @@ The key and the value have the same type. "One of many" looks up in a random one
   - Slow: MSVC doesn't inline a function that has a `try` block, not even with `__forceinline`. Every `erase` made one more call, with its arguments in memory.
   - Fix: `move_entries()`, `insert_key()` and `append_key()` have the block only for the types that need it.
   - Erasing and inserting in `flat_set<int>`: 1.75x faster at 1 entry, 1.2x at 16, nothing from 64 up. Strings and `flat_map`: no clear change.
+- **`erase_if` without a branch per entry** (2026-12), for keys and values that are trivially copyable and up to 16 bytes each
+  - Slow: when the erased entries follow no pattern, the CPU mispredicts the branch on the predicate's result.
+  - Fix: every entry is copied to the write position, which only a kept entry advances.
+  - `int`, the fastest of four passes. A figure is the speedup over the loop it replaced ("replaced"), or over the simpler loop from before the exception guarantees ("original"):
 
-### Open leads
+    | Case, entries | `flat_set`: replaced | original | `flat_map`: replaced | original |
+    |---|---|---|---|---|
+    | Random half, 16 | 1.02 | 0.77 | 0.85 | 0.93 |
+    | Random half, 128 and 1000 | 1.9-2.3 | 1.3-1.8 | 1.2-1.3 | 1.1-1.2 |
+    | Random half, 10'000 | 6.7 | 5.9 | 3.6 | 4.0 |
+    | Every 8th, 16 | 0.98 | 0.81 | 1.18 | 0.92 |
+    | Every 8th, 128 and 1000 | 1.0-1.4 | 0.87-1.0 | 0.90-0.98 | 0.87-0.93 |
+    | Every 8th, 10'000 | 1.16 | 0.84 | 0.89 | 0.94 |
 
-- `erase_if` on `flat_set<int>` runs at 0.69-0.79x of its speed before the exception guarantees, up to 1000 entries: about 0.2 ns per entry.
-  - A plain loop in place of the nested one restores it, but read up to 1.6x slower at 10'000 entries, where the branch on the predicate is hard to predict and the readings of every version vary by 1.3x.
-  - Next step: a loop without a branch per entry for trivially copyable keys, as in `chunked_deque::remove_if`.
+  - Cost against the replaced loop: about 0.06 ns per entry in `flat_map` from 1000 entries when the pattern is regular, so that the CPU predicts it.
