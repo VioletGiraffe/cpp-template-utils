@@ -60,7 +60,7 @@ Comparing two containers ignores `Compare`: `operator==` and `operator<=>` use t
 ## Set operations
 
 - `longestCommonStart()` returns the longest shared prefix of a container of ordered containers: `std::vector<std::string>{"Hello", "Heat", "Home"}` produces `"H"`.
-- `uniqueElements<ItemOrder>()` removes duplicates, optionally retaining the first or last occurrence order. The `std::set` overload is a no-op reference return.
+- `uniqueElements<ItemOrder>()` removes duplicates, optionally retaining the first or last occurrence order. The `std::set` overload returns a reference to its argument, whatever the set's comparator.
 - `setTheoreticDifference<OutputContainer>()` sorts copies of two unordered inputs and returns the elements present only in the first, each of them once and in sorted order.
-- `calculateDiff()` returns `common_elements`, `elements_from_a_not_in_b`, and `elements_from_b_not_in_a`.
+- `calculateDiff()` returns `common_elements`, `elements_from_a_not_in_b`, and `elements_from_b_not_in_a`, each without duplicates and in the order of the input. One comparator, `operator<` by default, decides for both inputs which elements are equal.
 - `is_equal_sets()` compares compatible containers without regard to order or to the number of duplicates; it leaves the inputs unchanged.

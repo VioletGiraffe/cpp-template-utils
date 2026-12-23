@@ -5,13 +5,19 @@ DISABLE_COMPILER_WARNINGS
 RESTORE_COMPILER_WARNINGS
 
 #include "container/set_operations.hpp"
+#include "container/std_container_helpers.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <list>
+#include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -69,6 +75,19 @@ TEST_CASE("uniqueElements", "[set_operations]")
 	// A std::set is already unique and comes back as itself
 	const std::set<int> set{ 1, 2, 3 };
 	CHECK(&SetOperations::uniqueElements(set) == &set);
+	CHECK(&SetOperations::uniqueElements<Order::KeepLastOccurrence>(set) == &set);
+
+	// Its own comparator decides what is unique, not operator<. A result built anew would have a null comparator here.
+	const auto byLength = [](const std::string& left, const std::string& right) { return left.size() < right.size(); };
+	const std::set<std::string, bool (*)(const std::string&, const std::string&)> setByLength({ "ccc", "bb", "a" }, byLength);
+	CHECK(&SetOperations::uniqueElements(setByLength) == &setByLength);
+
+	// Containers without random access
+	const std::list<int> list{ 3, 1, 3, 2, 1 };
+	CHECK(SetOperations::uniqueElements(list) == std::list<int>{ 3, 1, 2 });
+	CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(list) == std::list<int>{ 3, 2, 1 });
+	CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(std::deque<int>{ 1, 2, 1, 3, 2 }) == std::deque<int>{ 1, 3, 2 });
+	CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(Ints{}).empty());
 }
 
 TEST_CASE("calculateDiff", "[set_operations]")
@@ -126,15 +145,72 @@ TEST_CASE("calculateDiff", "[set_operations]")
 
 		const auto reordered = SetOperations::calculateDiff(Ints{}, Ints{ 3, 1, 2, 3 });
 		CHECK(reordered.elements_from_b_not_in_a == Ints{ 3, 1, 2 });
+
+		// Enough items for std::sort to reorder equal ones: it sorts short ranges by insertion, which is stable
+		Ints repeated;
+		for (int i = 0; i < 1000; ++i)
+			repeated.push_back(i * 7 % 10);
+		CHECK(SetOperations::calculateDiff(repeated, Ints{}).elements_from_a_not_in_b == Ints{ 0, 7, 4, 1, 8, 5, 2, 9, 6, 3 });
+		CHECK(SetOperations::calculateDiff(Ints{}, repeated).elements_from_b_not_in_a == Ints{ 0, 7, 4, 1, 8, 5, 2, 9, 6, 3 });
 	}
 
 	SECTION("mixed container types")
 	{
-		// std::set takes the member find and the reference-returning uniqueElements overload
 		const auto diff = SetOperations::calculateDiff(std::set<int>{ 1, 2 }, Ints{ 2, 3 });
 		CHECK(diff.elements_from_a_not_in_b == Ints{ 1 });
 		CHECK(diff.elements_from_b_not_in_a == Ints{ 3 });
 		CHECK(diff.common_elements == Ints{ 2 });
+
+		const auto characters = SetOperations::calculateDiff(std::string("hello"), std::string("lower"));
+		CHECK(characters.elements_from_a_not_in_b == "h");
+		CHECK(characters.elements_from_b_not_in_a == "wr");
+		CHECK(characters.common_elements == "loe");
+	}
+
+	SECTION("one comparator for both containers")
+	{
+		using Strings = std::vector<std::string>;
+		struct less_ignoring_case
+		{
+			bool operator()(const std::string& left, const std::string& right) const
+			{
+				return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(), [](char l, char r) {
+					return std::tolower(static_cast<unsigned char>(l)) < std::tolower(static_cast<unsigned char>(r));
+				});
+			}
+		};
+
+		const Strings a{ "ABC", "x" };
+		const std::set<std::string, less_ignoring_case> b{ "abc", "y" };
+
+		// The comparator of b does not make "ABC" and "abc" equal
+		const auto byDefault = SetOperations::calculateDiff<Strings, decltype(b), Strings>(a, b);
+		CHECK(byDefault.elements_from_a_not_in_b == a);
+		CHECK(byDefault.elements_from_b_not_in_a == Strings{ "abc", "y" });
+		CHECK(byDefault.common_elements.empty());
+
+		const auto ignoringCase = SetOperations::calculateDiff<Strings, decltype(b), Strings>(a, b, less_ignoring_case{});
+		CHECK(ignoringCase.elements_from_a_not_in_b == Strings{ "x" });
+		CHECK(ignoringCase.elements_from_b_not_in_a == Strings{ "y" });
+		CHECK(ignoringCase.common_elements == Strings{ "abc" });
+	}
+
+	SECTION("the number of comparisons is not quadratic")
+	{
+		Ints a;
+		Ints b;
+		for (int i = 0; i < 1000; ++i)
+		{
+			a.push_back(i * 7919 % 1000);
+			b.push_back(i * 7919 % 1000 + 500);
+		}
+
+		size_t comparisons = 0;
+		const auto diff = SetOperations::calculateDiff(a, b, [&comparisons](int left, int right) { ++comparisons; return left < right; });
+		CHECK(diff.common_elements.size() == 500);
+		CHECK(diff.elements_from_a_not_in_b.size() == 500);
+		CHECK(diff.elements_from_b_not_in_a.size() == 500);
+		CHECK(comparisons < 200'000); // A linear search for every item would take over 500'000
 	}
 }
 
@@ -244,4 +320,53 @@ TEST_CASE("is_equal_sets", "[set_operations]")
 	}
 
 	CHECK(is_equal_sets(std::vector<std::string>{ "b", "a" }, std::set<std::string>{ "a", "b" }));
+}
+
+TEST_CASE("add_item and container_aware_find", "[std_container_helpers]")
+{
+	SECTION("add_item moves what it can")
+	{
+		std::vector<std::unique_ptr<int>> vector;
+		std::set<std::unique_ptr<int>> set;
+		add_item(vector, std::make_unique<int>(1));
+		add_item(set, std::make_unique<int>(2));
+		CHECK(*vector.front() == 1);
+		CHECK(**set.begin() == 2);
+
+		const std::string item = "a";
+		std::set<std::string> strings;
+		add_item(strings, item);
+		CHECK(strings.contains("a"));
+	}
+
+	SECTION("container_aware_find returns an iterator, for std::string too")
+	{
+		const std::vector<int> vector{ 1, 2, 3 };
+		CHECK(container_aware_find(vector, 2) == vector.begin() + 1);
+		CHECK(container_aware_find(vector, 4) == vector.end());
+
+		const std::set<int> set{ 1, 2, 3 };
+		CHECK(container_aware_find(set, 2) == std::next(set.begin()));
+		CHECK(container_aware_find(set, 4) == set.end());
+
+		const int array[]{ 1, 2, 3 };
+		CHECK(container_aware_find(array, 2) == array + 1);
+
+		const std::string string = "abc";
+		CHECK(container_aware_find(string, 'b') == string.begin() + 1);
+		CHECK(container_aware_find(string, 'x') == string.end());
+
+		const transparent_set<std::string> transparent{ "a", "b" };
+		CHECK(container_aware_find(transparent, std::string_view("b")) == std::next(transparent.begin()));
+	}
+
+	SECTION("an exception from a comparison reaches the caller")
+	{
+		struct failure {};
+		struct throwing
+		{
+			bool operator==(const throwing&) const { throw failure{}; }
+		};
+		CHECK_THROWS_AS(container_aware_find(std::vector<throwing>(1), throwing{}), failure);
+	}
 }

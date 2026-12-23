@@ -68,62 +68,60 @@ template <ItemOrder order = ItemOrder::KeepFirstOccurrence, class ContainerType>
 	};
 
 	ContainerType result;
-	// c.size() is an upper bound for the result: capacity for the duplicates is the price of not reallocating
-	if constexpr (order == ItemOrder::KeepFirstOccurrence && detail::HasReserve<ContainerType>)
-		result.reserve(c.size());
+	std::set<ItemRef> helperSet; // Tells whether an equal item has already been seen
 
-	std::set<ItemRef> helperSet;
-	// Inserting into std::set to check whether or not the item is unique.
-	for (auto it = c.cbegin(), end = c.cend(); it != end; ++it)
+	if constexpr (order == ItemOrder::KeepFirstOccurrence)
 	{
-		auto insertionResult = helperSet.emplace(ItemRef{it}); // true if a new element was inserted
-		const bool unique = insertionResult.second;
-		if constexpr (order == ItemOrder::KeepFirstOccurrence)
+		// c.size() is an upper bound for the result: capacity for the duplicates is the price of not reallocating
+		if constexpr (detail::HasReserve<ContainerType>)
+			result.reserve(c.size());
+
+		for (auto it = c.cbegin(), end = c.cend(); it != end; ++it)
 		{
-			if (unique)
+			if (helperSet.emplace(ItemRef{ it }).second)
 				result.insert(result.end(), *it);
 		}
-		else
-		{
-			// emplace keeps the element already in the set, so a later occurrence has to replace it
-			if (!unique)
-			{
-				helperSet.erase(insertionResult.first);
-				helperSet.insert(ItemRef{ it });
-			}
-		}
 	}
-
-	if constexpr (order == ItemOrder::KeepLastOccurrence)
+	else
 	{
-		// helperSet is ordered by value, so sorting the iterators restores the order of c
+		// From the end, the last occurrence is the first one seen
 		std::vector<ConstIterator> uniqueIterators;
-		uniqueIterators.reserve(helperSet.size());
-		for (const auto& itemRef: helperSet)
-			uniqueIterators.emplace_back(itemRef.it);
+		for (auto it = c.cend(), begin = c.cbegin(); it != begin; )
+		{
+			--it;
+			if (helperSet.emplace(ItemRef{ it }).second)
+				uniqueIterators.push_back(it);
+		}
 
-		std::sort(uniqueIterators.begin(), uniqueIterators.end(), std::less{});
 		if constexpr (detail::HasReserve<ContainerType>)
 			result.reserve(uniqueIterators.size());
 
-		for (const auto& it: uniqueIterators)
-			result.insert(result.end(), *it);
+		for (auto it = uniqueIterators.crbegin(), end = uniqueIterators.crend(); it != end; ++it)
+			result.insert(result.end(), **it);
 	}
 
 	return result;
 }
 
-template <typename ItemType>
-[[nodiscard]] const std::set<ItemType>& uniqueElements(const std::set<ItemType>& set)
+// Unique by the set's own comparator, whatever operator< of its items says
+template <ItemOrder order = ItemOrder::KeepFirstOccurrence, typename ItemType, typename Comparator, typename Allocator>
+[[nodiscard]] const std::set<ItemType, Comparator, Allocator>& uniqueElements(const std::set<ItemType, Comparator, Allocator>& set)
 {
 	return set;
 }
 
 // Returns a reference to its argument, so a temporary would leave the caller with a dangling one
-template <typename ItemType>
-void uniqueElements(const std::set<ItemType>&&) = delete;
+template <ItemOrder order = ItemOrder::KeepFirstOccurrence, typename ItemType, typename Comparator, typename Allocator>
+void uniqueElements(const std::set<ItemType, Comparator, Allocator>&&) = delete;
 
 namespace detail {
+	template <typename Comparator>
+	[[nodiscard]] auto pointeeLess(Comparator& comp)
+	{
+		return [&comp](const auto* left, const auto* right) { return comp(*left, *right); };
+	}
+
+	// Equivalent items keep their order in c
 	template <class ContainerType, typename Comparator>
 	[[nodiscard]] std::vector<const typename ContainerType::value_type*> sortedPointers(const ContainerType& c, Comparator& comp)
 	{
@@ -135,9 +133,8 @@ namespace detail {
 		for (const auto& item: c)
 			pointers.push_back(std::addressof(item));
 
-		const auto pointeeLess = [&comp](const auto* left, const auto* right) { return comp(*left, *right); };
-		if (!std::is_sorted(pointers.begin(), pointers.end(), pointeeLess))
-			std::sort(pointers.begin(), pointers.end(), pointeeLess);
+		if (!std::is_sorted(pointers.begin(), pointers.end(), pointeeLess(comp)))
+			std::stable_sort(pointers.begin(), pointers.end(), pointeeLess(comp));
 
 		return pointers;
 	}
@@ -180,27 +177,43 @@ struct Diff
 	ContainerType elements_from_b_not_in_a;
 };
 
-// Each bucket holds every matching item once, hence the deduplication: each loop carries the multiplicity of the container it iterates.
-template <class ContainerType1, class ContainerType2, class ResultContainerType = ContainerType2>
-[[nodiscard]] Diff<ResultContainerType> calculateDiff(const ContainerType1& a, const ContainerType2& b)
+//
+// Compares by comp only, never by a comparator that a or b has.
+// Requires items that comp can order: a NaN among floating-point numbers is undefined behavior, as in std::sort.
+// Each result holds an item once, in the order of the container it comes from. The common items come from b.
+// If ResultContainerType has a comparator, as the type of b may, that one decides the order and drops the items it finds equal.
+// That comparator is default-constructed: a function pointer would be null.
+//
+
+template <class ContainerType1, class ContainerType2, class ResultContainerType = ContainerType2, typename ComparatorType = std::less<>>
+[[nodiscard]] Diff<ResultContainerType> calculateDiff(const ContainerType1& a, const ContainerType2& b, ComparatorType comp = {})
 {
-	const auto& uniqueA = uniqueElements(a);
-	const auto& uniqueB = uniqueElements(b);
+	static_assert(std::is_same_v<typename ContainerType1::value_type, typename ContainerType2::value_type>, "The comparator may order two item types differently: convert one of them");
+
+	const auto sortedA = detail::sortedPointers(a, comp);
+	const auto sortedB = detail::sortedPointers(b, comp);
+	const auto less = detail::pointeeLess(comp);
+
+	const auto contains = [&less](const auto& sorted, const auto& item) {
+		return std::binary_search(sorted.begin(), sorted.end(), std::addressof(item), less);
+	};
+	// The sort is stable: the first of several equivalent items is their first occurrence
+	const auto isFirstOccurrence = [&less](const auto& sorted, const auto& item) {
+		return *std::lower_bound(sorted.begin(), sorted.end(), std::addressof(item), less) == std::addressof(item);
+	};
 
 	Diff<ResultContainerType> diff;
 
-	for (const auto& item_a: uniqueA)
+	for (const auto& item: a)
 	{
-		if (container_aware_find(uniqueB, item_a) == std::end(uniqueB))
-			add_item(diff.elements_from_a_not_in_b, item_a);
+		if (isFirstOccurrence(sortedA, item) && !contains(sortedB, item))
+			add_item(diff.elements_from_a_not_in_b, item);
 	}
 
-	for (const auto& item_b : uniqueB)
+	for (const auto& item: b)
 	{
-		if (container_aware_find(uniqueA, item_b) == std::end(uniqueA))
-			add_item(diff.elements_from_b_not_in_a, item_b);
-		else
-			add_item(diff.common_elements, item_b);
+		if (isFirstOccurrence(sortedB, item))
+			add_item(contains(sortedA, item) ? diff.common_elements : diff.elements_from_b_not_in_a, item);
 	}
 
 	return diff;
