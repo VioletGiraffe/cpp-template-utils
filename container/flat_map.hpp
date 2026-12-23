@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -795,29 +796,77 @@ private:
 			return std::min(_keys.capacity(), _values.capacity()) - original_size >= appended_count; // Appended without reallocating
 	}
 
-	template <typename KeyArgument, typename... MappedArguments>
+	// ValueIsDetached: the value has already been checked not to be one of this map's own
+	template <bool ValueIsDetached = false, typename KeyArgument, typename... MappedArguments>
 	void insert_entry(size_type index, KeyArgument&& key, MappedArguments&&... mapped_arguments)
 	{
-		// Must be built before either vector changes: the arguments may refer to entries of this map
-		// Must be built key first: the key argument may refer to a part of the object the value is moved from
-		Key new_key(std::forward<KeyArgument>(key));
-		Mapped new_value(std::forward<MappedArguments>(mapped_arguments)...);
+		constexpr bool value_is_moved_in = sizeof...(MappedArguments) == 1 && (std::same_as<MappedArguments, Mapped> && ...);
+		// A value that is moved in can't be a key: keys are only exposed as const
+		constexpr bool value_may_refer_to_a_key = sizeof...(MappedArguments) != 0 && !value_is_moved_in;
+		// A small trivial value is always built: that is free, and cheaper than checking where the argument is stored
+		constexpr bool build_value = value_may_refer_to_a_key || (std::is_trivially_copyable_v<Mapped> && sizeof(Mapped) <= 2 * sizeof(void*));
+		// A copied key is built too: std::vector makes no promise when a copy constructor throws in the middle of it
+		constexpr bool build_key = value_may_refer_to_a_key || (std::same_as<std::remove_cvref_t<KeyArgument>, Key> && !std::same_as<KeyArgument, Key>);
 
-		try {
-			_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::move(new_key));
-			_values.emplace(_values.begin() + static_cast<difference_type>(index), std::move(new_value));
-		} catch (...) {
-			if constexpr (FlatContainerInternal::NothrowMovable<Key> && FlatContainerInternal::NothrowMovable<Mapped>) {
-				if (_keys.size() != _values.size()) // Only _values has failed
-					_keys.erase(_keys.begin() + static_cast<difference_type>(index));
-			} else {
-				constexpr bool grows_safely = FlatContainerInternal::RelocatesSafely<Key> && FlatContainerInternal::RelocatesSafely<Mapped>;
-				if (index == _values.size() && (grows_safely || existing_entries_intact(index, 1)))
-					truncate(index);
-				else
-					clear();
+		// Whatever is built must be built before either vector changes: the arguments may refer to entries of this map
+		// The key must be built first: its argument may refer to a part of the object the value is moved from
+		std::conditional_t<build_key, Key, KeyArgument&&> new_key(std::forward<KeyArgument>(key));
+
+		if constexpr (build_value) {
+			Mapped new_value(std::forward<MappedArguments>(mapped_arguments)...);
+			try {
+				_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<decltype(new_key)>(new_key));
+				_values.emplace(_values.begin() + static_cast<difference_type>(index), std::move(new_value));
+			} catch (...) {
+				undo_failed_insertion(index);
+				throw;
 			}
-			throw;
+		} else {
+			// std::vector::emplace() may shift its elements before it reads an rvalue of their own type, as libstdc++ does
+			if constexpr (value_is_moved_in && !ValueIsDetached) {
+				if (index != size() && (is_own_value(mapped_arguments) && ...)) {
+					Key detached_key(std::forward<decltype(new_key)>(new_key));
+					Mapped detached_value(std::forward<MappedArguments>(mapped_arguments)...);
+					try {
+						insert_entry<true>(index, std::move(detached_key), std::move(detached_value));
+					} catch (...) {
+						if (!empty()) // Not cleared, so _values has not changed and the argument still refers to its entry
+							((mapped_arguments = std::move(detached_value)), ...);
+						throw;
+					}
+					return;
+				}
+			}
+
+			try {
+				_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<decltype(new_key)>(new_key));
+				_values.emplace(_values.begin() + static_cast<difference_type>(index), std::forward<MappedArguments>(mapped_arguments)...);
+			} catch (...) {
+				undo_failed_insertion(index);
+				throw;
+			}
+		}
+	}
+
+	[[nodiscard]] bool is_own_value(const Mapped& value) const noexcept
+	{
+		const std::less<const Mapped*> before;
+		const Mapped* const address = std::addressof(value);
+		return !before(address, _values.data()) && before(address, _values.data() + _values.size());
+	}
+
+	// For the handler of a throw from placing the entry at index into the two vectors
+	void undo_failed_insertion(size_type index)
+	{
+		if constexpr (FlatContainerInternal::NothrowMovable<Key> && FlatContainerInternal::NothrowMovable<Mapped>) {
+			if (_keys.size() != _values.size()) // Only _values has failed
+				_keys.erase(_keys.begin() + static_cast<difference_type>(index));
+		} else {
+			constexpr bool grows_safely = FlatContainerInternal::RelocatesSafely<Key> && FlatContainerInternal::RelocatesSafely<Mapped>;
+			if (index == _values.size() && (grows_safely || existing_entries_intact(index, 1)))
+				truncate(index);
+			else
+				clear();
 		}
 	}
 

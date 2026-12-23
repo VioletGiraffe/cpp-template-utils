@@ -1035,12 +1035,93 @@ TEST_CASE("flat_map insertion accepts arguments that refer to its own entries", 
 		CHECK((map.values() == std::vector<int>{ 5, 6, 70 }));
 	}
 
+	SECTION("try_emplace, the value is moved from another entry")
+	{
+		CHECK(map.try_emplace(1, std::move(map.at(7))).second);
+		CHECK((map.keys() == std::vector<int>{ 1, 5, 7 }));
+		CHECK(map.at(1) == 70);
+		CHECK(map.at(5) == 6);
+	}
+
 	SECTION("try_emplace, the key is a mapped value")
 	{
 		CHECK(map.try_emplace(first_value, 60).second);
 		CHECK((map.keys() == std::vector<int>{ 5, 6, 7 }));
 		CHECK((map.values() == std::vector<int>{ 6, 60, 70 }));
 	}
+}
+
+TEST_CASE("flat_map inserts a value moved from another of its entries", "[flat-map]")
+{
+	struct named_item
+	{
+		std::string name;
+		int number;
+	};
+
+	const std::string long_name{ "b, a name long enough to defeat the small string optimization" };
+	const auto make_map = [&](bool spare_capacity) {
+		flat_map<std::string, named_item> map;
+		map.reserve(spare_capacity ? 10 : 3);
+		for (const auto& name : { std::string("m"), std::string("p"), std::string("t") })
+			map.try_emplace(name, named_item{ name == "p" ? long_name : name, name[0] });
+		return map;
+	};
+
+	const bool spare_capacity = GENERATE(true, false);
+	CAPTURE(spare_capacity);
+
+	// Before, between and after the existing entries
+	for (const std::string new_key : { "a", "n", "q", "z" }) {
+		CAPTURE(new_key);
+		auto map = make_map(spare_capacity);
+		CHECK(map.try_emplace(new_key, std::move(map.at("p"))).second);
+		CHECK(map.size() == 4);
+		CHECK(map.at(new_key).name == long_name);
+		CHECK(map.at(new_key).number == 'p');
+		CHECK(map.at("m").name == "m");
+		CHECK(map.at("t").name == "t");
+	}
+
+	// The key is a part of the value being moved, as a string and as a view
+	auto map = make_map(spare_capacity);
+	CHECK(map.try_emplace(map.at("p").name, std::move(map.at("p"))).second);
+	CHECK(map.at(long_name).name == long_name);
+
+	map = make_map(spare_capacity);
+	CHECK(map.try_emplace(std::string_view(map.at("p").name), std::move(map.at("p"))).second);
+	CHECK(map.at(long_name).name == long_name);
+
+	// The key is moved out of the value first
+	map = make_map(spare_capacity);
+	CHECK(map.try_emplace(std::move(map.at("p").name), std::move(map.at("p"))).second);
+	REQUIRE(map.contains(long_name));
+	CHECK(map.at(long_name).number == 'p');
+}
+
+TEST_CASE("flat_map moves a moved-in key and value once", "[flat-map]")
+{
+	flat_map<counted_move, counted_move> map;
+	map.reserve(10);
+	const auto moves = [](auto&& operation) {
+		counted_move::moves = 0;
+		operation();
+		return counted_move::moves;
+	};
+
+	// Appended with room to spare, so no other entry moves
+	CHECK(moves([&] { CHECK(map.try_emplace(counted_move(1), counted_move(10)).second); }) == 2);
+	CHECK(moves([&] { CHECK(map.insert_or_assign(counted_move(2), counted_move(20)).second); }) == 2);
+	CHECK(moves([&] { CHECK(map.append_sorted_unique(counted_move(3), counted_move(30))); }) == 2);
+	map.begin_batch();
+	CHECK(moves([&] { map.append_unsorted(counted_move(4), counted_move(40)); }) == 2);
+	map.end_batch();
+	CHECK(map.size() == 4);
+
+	flat_map<counted_move, int> default_values;
+	default_values.reserve(10);
+	CHECK(moves([&] { CHECK(default_values[counted_move(1)] == 0); }) == 1);
+	CHECK(moves([&] { CHECK(default_values.try_emplace(counted_move(2), 20).second); }) == 1);
 }
 
 TEST_CASE("flat_map insertion reads the key before moving from a value that contains it", "[flat-map]")
