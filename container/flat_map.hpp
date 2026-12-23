@@ -43,7 +43,7 @@ namespace FlatContainerInternal {
 			return false;
 	}
 
-	// Weaker than std::input_iterator on purpose: a flat_map iterator over move-only values does not satisfy that
+	// Weaker than std::input_iterator on purpose: in C++20, an iterator that returns a pair of references to move-only values does not satisfy that
 	template <typename T>
 	concept Iterator = requires(T iterator) { *iterator; ++iterator; };
 
@@ -134,6 +134,18 @@ namespace FlatContainerInternal {
 	template <typename InputIterator>
 	using iterator_mapped_type = decltype(std::declval<typename std::iterator_traits<InputIterator>::value_type>().second);
 
+	// Takes std::forward<Entry>(entry).second, and returns it with the value category that std::get gives it for a pair
+	// The two differ for a member that is an rvalue reference: the expression is an lvalue even if the entry is not
+	// The argument must not be entry.second: a member that is a bit-field binds to a reference only as an rvalue
+	template <typename Entry, typename Member, typename T>
+	[[nodiscard]] constexpr decltype(auto) forward_member(T&& member) noexcept
+	{
+		if constexpr (std::is_rvalue_reference_v<Member> && !std::is_lvalue_reference_v<Entry>)
+			return static_cast<Member>(member);
+		else
+			return std::forward<T>(member);
+	}
+
 	// Tests what the conversion to a pair constructs: a copy constructor may accept a mutable value only
 	template <typename Key, typename Mapped, typename MappedReference>
 	concept CopyableEntry = std::is_copy_constructible_v<Key> && std::is_constructible_v<Mapped, const MappedReference&>;
@@ -174,6 +186,30 @@ namespace FlatContainerInternal {
 			return right == left;
 		}
 	};
+
+	// What std::common_reference gives for an entry and a std::pair, if a pair can't be the common type because it can't be copied
+	// The iterator concepts of the standard require such a type
+	// PairKey: Key, or const Key as in the entries of std::map
+	template <typename Key, typename Mapped, typename MappedReference>
+	struct flat_map_common_reference : flat_map_reference<Key, Mapped, MappedReference>
+	{
+		using base = flat_map_reference<Key, Mapped, MappedReference>;
+
+		template <typename OtherMappedReference>
+			requires std::convertible_to<const OtherMappedReference&, MappedReference>
+		flat_map_common_reference(const flat_map_reference<Key, Mapped, OtherMappedReference>& entry) noexcept: base{ entry.first, entry.second } {}
+
+		template <typename PairKey> requires std::same_as<std::remove_const_t<PairKey>, Key>
+		flat_map_common_reference(std::pair<PairKey, Mapped>& pair) noexcept: base{ pair.first, pair.second } {}
+
+		template <typename PairKey> requires (std::same_as<std::remove_const_t<PairKey>, Key> && std::convertible_to<const Mapped&, MappedReference>)
+		flat_map_common_reference(const std::pair<PairKey, Mapped>& pair) noexcept: base{ pair.first, pair.second } {}
+	};
+
+	// PairMapped: the pair's second type, const and a reference as the pair is
+	template <typename Key, typename Mapped, typename MappedReference, typename PairKey, typename PairMapped>
+		requires (std::same_as<std::remove_const_t<PairKey>, Key> && !(CopyableEntry<Key, Mapped, MappedReference> && std::is_copy_constructible_v<Mapped>))
+	using flat_map_common_reference_t = flat_map_common_reference<Key, Mapped, std::common_reference_t<MappedReference, PairMapped>>;
 
 	template <typename Reference>
 	class flat_map_arrow_proxy
@@ -963,6 +999,20 @@ namespace FlatContainerInternal {
 
 } // namespace FlatContainerInternal
 
+template <typename Key, typename Mapped, typename MappedReference, typename PairKey, template <typename> typename EntryQualifiers, template <typename> typename PairQualifiers>
+	requires requires { typename FlatContainerInternal::flat_map_common_reference_t<Key, Mapped, MappedReference, PairKey, PairQualifiers<Mapped>>; }
+struct std::basic_common_reference<FlatContainerInternal::flat_map_reference<Key, Mapped, MappedReference>, std::pair<PairKey, Mapped>, EntryQualifiers, PairQualifiers>
+{
+	using type = FlatContainerInternal::flat_map_common_reference_t<Key, Mapped, MappedReference, PairKey, PairQualifiers<Mapped>>;
+};
+
+template <typename Key, typename Mapped, typename MappedReference, typename PairKey, template <typename> typename PairQualifiers, template <typename> typename EntryQualifiers>
+	requires requires { typename FlatContainerInternal::flat_map_common_reference_t<Key, Mapped, MappedReference, PairKey, PairQualifiers<Mapped>>; }
+struct std::basic_common_reference<std::pair<PairKey, Mapped>, FlatContainerInternal::flat_map_reference<Key, Mapped, MappedReference>, PairQualifiers, EntryQualifiers>
+{
+	using type = FlatContainerInternal::flat_map_common_reference_t<Key, Mapped, MappedReference, PairKey, PairQualifiers<Mapped>>;
+};
+
 // Marks the overloads that adopt a caller's vectors as they are: ordered by the container's comparator, no duplicate keys
 struct sorted_unique_t { explicit sorted_unique_t() = default; };
 inline constexpr sorted_unique_t sorted_unique{};
@@ -1304,7 +1354,8 @@ public:
 		try {
 			for (; first != last; ++first) {
 				auto&& entry = *first; // Read once: the iterator may compute it
-				append_unsorted(std::forward<decltype(entry)>(entry).first, std::forward<decltype(entry)>(entry).second);
+				append_unsorted(FlatContainerInternal::forward_member<decltype(entry), decltype(entry.first)>(std::forward<decltype(entry)>(entry).first),
+					FlatContainerInternal::forward_member<decltype(entry), decltype(entry.second)>(std::forward<decltype(entry)>(entry).second));
 			}
 			end_batch();
 		} catch (...) {
@@ -1399,8 +1450,8 @@ public:
 
 		for (; first != last; ++first) {
 			auto&& entry = *first; // Read once: the iterator may compute it
-			incoming._keys.emplace_back(std::forward<decltype(entry)>(entry).first);
-			incoming._values.emplace_back(std::forward<decltype(entry)>(entry).second);
+			incoming._keys.emplace_back(FlatContainerInternal::forward_member<decltype(entry), decltype(entry.first)>(std::forward<decltype(entry)>(entry).first));
+			incoming._values.emplace_back(FlatContainerInternal::forward_member<decltype(entry), decltype(entry.second)>(std::forward<decltype(entry)>(entry).second));
 		}
 		assert(std::is_sorted(incoming._keys.begin(), incoming._keys.end(), _compare));
 		merge_sorted(std::move(incoming));

@@ -10,6 +10,7 @@ RESTORE_COMPILER_WARNINGS
 #include <cctype>
 #include <compare>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -783,6 +784,7 @@ TEST_CASE("flat_map entries with move-only values don't claim to convert to a pa
 	using mutable_copy_map = flat_map<int, mutable_copy>;
 	static_assert(std::is_convertible_v<mutable_copy_map::reference, mutable_copy_map::value_type>);
 	static_assert(!std::is_convertible_v<mutable_copy_map::const_reference, mutable_copy_map::value_type>);
+	static_assert(std::random_access_iterator<mutable_copy_map::iterator> && std::random_access_iterator<mutable_copy_map::const_iterator>);
 }
 
 TEST_CASE("flat_map supports move-only non-default-constructible mapped values", "[flat-map]")
@@ -1561,6 +1563,125 @@ TEST_CASE("flat_map iterators refuse reordering algorithms", "[flat-map]")
 
 	static_assert(std::random_access_iterator<iterator>);
 	static_assert(std::indirectly_readable<iterator>);
+}
+
+namespace {
+
+template <typename Map>
+concept random_access_map = std::ranges::random_access_range<Map> && std::ranges::random_access_range<const Map>
+	&& std::ranges::common_range<Map> && !std::permutable<typename Map::iterator>;
+
+// Yields a pair of references, as an iterator over two parallel arrays does
+struct moving_iterator
+{
+	using iterator_category = std::input_iterator_tag;
+	using value_type = std::pair<int, std::unique_ptr<int>>;
+	using difference_type = std::ptrdiff_t;
+	using pointer = void;
+	using reference = std::pair<const int&, std::unique_ptr<int>&&>;
+
+	const int* key;
+	std::unique_ptr<int>* value;
+
+	reference operator*() const { return { *key, std::move(*value) }; }
+	moving_iterator& operator++() { ++key; ++value; return *this; }
+	moving_iterator operator++(int) { const auto old = *this; ++*this; return old; }
+	bool operator==(const moving_iterator& other) const { return key == other.key; }
+};
+
+struct bit_field_entry
+{
+	int first : 8;
+	int second : 8;
+};
+
+} // namespace
+
+TEST_CASE("flat_map with move-only keys or values works with the standard range algorithms", "[flat-map]")
+{
+	using pointer = std::unique_ptr<int>;
+	static_assert(random_access_map<flat_map<int, int>>);
+	static_assert(random_access_map<flat_map<int, bool>>);
+	static_assert(random_access_map<flat_map<int, pointer>>);
+	static_assert(random_access_map<flat_map<pointer, int>>);
+	static_assert(random_access_map<flat_map<pointer, pointer>>);
+	static_assert(random_access_map<flat_map<pointer, bool>>);
+
+	// Entries that can be copied are still copied into a pair
+	static_assert(std::same_as<std::iter_common_reference_t<flat_map<int, int>::iterator>, std::pair<int, int>>);
+
+	flat_map<int, pointer> map;
+	for (int key = 1; key <= 3; ++key)
+		map.try_emplace(key, std::make_unique<int>(key * 10));
+	const auto& const_map = map;
+	const auto key_of = [](const auto& entry) { return entry.first; };
+
+	SECTION("reading")
+	{
+		CHECK(std::ranges::find_if(map, [](const auto& entry) { return *entry.second == 20; }) == map.begin() + 1);
+		CHECK(std::ranges::find(const_map, 3, key_of) == const_map.begin() + 2);
+		CHECK(std::ranges::lower_bound(map, 2, {}, key_of) == map.begin() + 1);
+		CHECK(std::ranges::count_if(const_map, [](auto&& entry) { return *entry.second > 10; }) == 2);
+		CHECK(std::ranges::is_sorted(map, {}, key_of));
+		CHECK(std::ranges::equal(map, const_map));
+
+		int last_of_filtered = 0;
+		for (const auto& entry : map | std::views::filter([](const auto& e) { return e.first != 2; }))
+			last_of_filtered = *entry.second;
+		CHECK(last_of_filtered == 30);
+	}
+
+	SECTION("writing to the values")
+	{
+		std::ranges::for_each(map, [](auto&& entry) { if (entry.first == 2) entry.second = nullptr; });
+		CHECK(map.at(2) == nullptr);
+		CHECK(*map.at(3) == 30);
+
+		flat_map<pointer, bool> flags;
+		flags.try_emplace(std::make_unique<int>(1), false);
+		std::ranges::for_each(flags, [](auto&& entry) { entry.second = true; });
+		CHECK(flags.begin()->second == true);
+	}
+
+	SECTION("the common reference refers to the items of an entry or a pair")
+	{
+		using common = std::iter_common_reference_t<flat_map<int, pointer>::iterator>;
+		const common from_entry = *map.begin();
+		CHECK(&from_entry.second == &map.values().front());
+
+		std::pair<int, pointer> pair{ 5, nullptr };
+		const common from_pair = pair;
+		CHECK(&from_pair.first == &pair.first);
+		CHECK(&from_pair.second == &pair.second);
+
+		const std::pair<const int, pointer> map_entry{ 5, nullptr };
+		const std::common_reference_t<flat_map<int, pointer>::reference, const std::pair<const int, pointer>&> from_map_entry = map_entry;
+		CHECK(&from_map_entry.second == &map_entry.second);
+	}
+
+	SECTION("inserting from an iterator that returns a pair of references")
+	{
+		const int keys[]{ 5, 4 };
+		pointer values[]{ std::make_unique<int>(50), std::make_unique<int>(40) };
+		map.insert(moving_iterator{ keys, values }, moving_iterator{ keys + 2, values + 2 });
+		CHECK((map.keys() == std::vector<int>{ 1, 2, 3, 4, 5 }));
+		CHECK(*map.at(4) == 40);
+
+		const int sorted_keys[]{ 6, 7 };
+		pointer more_values[]{ std::make_unique<int>(60), std::make_unique<int>(70) };
+		map.insert_sorted(moving_iterator{ sorted_keys, more_values }, moving_iterator{ sorted_keys + 2, more_values + 2 });
+		CHECK(map.size() == 7);
+		CHECK(*map.at(7) == 70);
+	}
+}
+
+TEST_CASE("flat_map inserts a range of entries that consist of bit-fields", "[flat-map]")
+{
+	std::vector<bit_field_entry> entries{ { 1, 10 }, { 2, 20 } };
+	flat_map<int, int> map(std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+	map.insert_sorted(std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+	CHECK((map.keys() == std::vector<int>{ 1, 2 }));
+	CHECK((map.values() == std::vector<int>{ 10, 20 }));
 }
 
 TEST_CASE("flat_set appends strictly ordered unique values without consuming rejected values", "[flat-set]")
@@ -3377,6 +3498,8 @@ namespace functions_named_as_in_flat_map {
 	void merge_into(std::vector<T>&, std::vector<T>&, std::vector<T>&, const std::vector<FlatContainerInternal::insertion>&) = delete;
 	template <typename Key, typename Compare>
 	bool sorted_and_unique(const std::vector<Key>&, const Compare&) = delete;
+	template <typename Entry, typename Member, typename T>
+	void forward_member(T&&) = delete;
 
 }
 
@@ -3390,6 +3513,11 @@ TEST_CASE("flat containers never call functions from the namespace of the key", 
 	set.merge(flat_set<key, functions_named_as_in_flat_map::less>{ key{ 3 } });
 	CHECK(set.size() == 3);
 	CHECK(set.upper_bound(key{ 2 })->value == 3);
+
+	const std::vector<std::pair<key, int>> entries{ { key{ 2 }, 20 }, { key{ 1 }, 10 } };
+	flat_map<key, int, functions_named_as_in_flat_map::less> map(entries.begin(), entries.end());
+	map.insert_sorted(entries.begin(), entries.begin() + 1);
+	CHECK(map.size() == 2);
 }
 
 TEST_CASE("erase_if() takes a predicate that can't be copied or moved", "[flat-map][flat-set]")
