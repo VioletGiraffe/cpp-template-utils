@@ -136,6 +136,7 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 
 Measured with `tests/test-app/flat_map_benchmarks.cpp`; its header has the run command and the entry types.
 All figures (2026-12) are MSVC 19.52 on an i5-12600K, pinned to the P-cores, Release build: 15 samples, two interleaved passes, the mean of the fastest third, then the faster pass.
+The entries on the shared base class and on merging a few entries into many use the fastest sample of two or three passes instead: the PC was not idle.
 Containers whose code did not change between two builds read 0.91-1.09x in 90% of the cases, and a few read 1.5x off or more: a difference within that range, or in one size only, means nothing.
 
 ### Against the standard maps

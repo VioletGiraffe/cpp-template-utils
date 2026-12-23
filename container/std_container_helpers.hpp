@@ -15,16 +15,15 @@
 template <typename value_type>
 using transparent_set = std::set<value_type, std::less<>>;
 
+// push_back() if the container has it, otherwise insert()
 template <class Container, typename ItemType>
-void add_item(Container& container, ItemType&& item) requires requires { container.push_back(std::forward<ItemType>(item)); }
+void add_item(Container& container, ItemType&& item)
+	requires (requires { container.push_back(std::forward<ItemType>(item)); } || requires { container.insert(std::forward<ItemType>(item)); })
 {
-	container.push_back(std::forward<ItemType>(item));
-}
-
-template <class Container, typename ItemType>
-void add_item(Container& container, ItemType&& item) requires requires { container.insert(std::forward<ItemType>(item)); }
-{
-	container.insert(std::forward<ItemType>(item));
+	if constexpr (requires { container.push_back(std::forward<ItemType>(item)); })
+		container.push_back(std::forward<ItemType>(item));
+	else
+		container.insert(std::forward<ItemType>(item));
 }
 
 // The return type excludes std::string, whose find() returns an index

@@ -4,6 +4,7 @@ DISABLE_COMPILER_WARNINGS
 #include "3rdparty/catch2/catch.hpp"
 RESTORE_COMPILER_WARNINGS
 
+#include "container/flat_map.hpp"
 #include "container/set_operations.hpp"
 #include "container/std_container_helpers.hpp"
 
@@ -14,13 +15,52 @@ RESTORE_COMPILER_WARNINGS
 #include <functional>
 #include <iterator>
 #include <list>
+#include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace {
+
+using IntComparison = bool (*)(int, int);
+
+bool descending(int left, int right) { return left > right; }
+
+// Tells apart fewer items than operator<
+bool by_tens(int left, int right) { return left / 10 < right / 10; }
+
+struct int_less_by_tens
+{
+	bool operator()(int left, int right) const { return by_tens(left, right); }
+};
+
+struct hash_by_tens
+{
+	size_t operator()(int i) const { return static_cast<size_t>(i / 10); }
+};
+
+struct equal_by_tens
+{
+	bool operator()(int left, int right) const { return left / 10 == right / 10; }
+};
+
+template <typename T>
+struct one_parameter_vector : std::vector<T>
+{
+	using std::vector<T>::vector;
+};
+
+template <typename T>
+using set_by_pointer = std::set<T, bool (*)(T, T)>;
+
+} // namespace
 
 TEST_CASE("longestCommonStart", "[set_operations]")
 {
@@ -50,6 +90,26 @@ TEST_CASE("longestCommonStart", "[set_operations]")
 	CHECK(SetOperations::longestCommonStart(IntSequences{ { 1, 2, 3 }, { 1, 2 } }) == std::vector<int>{ 1, 2 });
 	CHECK(SetOperations::longestCommonStart(IntSequences{ { 1, 2, 3 }, { 1, 2, 3 } }) == std::vector<int>{ 1, 2, 3 });
 	CHECK(SetOperations::longestCommonStart(IntSequences{ { 1, 2, 3 }, { 4, 5 } }).empty());
+
+	SECTION("containers without random access")
+	{
+		using Set = std::set<int>;
+		CHECK(SetOperations::longestCommonStart(std::vector<Set>{ { 1, 2, 3 }, { 1, 2, 4 } }) == Set{ 1, 2 });
+		CHECK(SetOperations::longestCommonStart(std::vector<Set>{ { 1, 2 }, { 1, 2, 4 } }) == Set{ 1, 2 });
+		CHECK(SetOperations::longestCommonStart(std::vector<Set>{ { 1, 2 }, { 2 } }).empty());
+		CHECK(SetOperations::longestCommonStart(std::list<std::string>{ "abc", "abd", "ab" }) == "ab");
+		CHECK(SetOperations::longestCommonStart(std::set<std::string>{ "abc", "abd" }) == "ab");
+		CHECK(SetOperations::longestCommonStart(std::list<std::list<int>>{ { 1, 2 }, { 1, 3 } }) == std::list<int>{ 1 });
+		CHECK(SetOperations::longestCommonStart(std::vector<flat_set<int>>{ { 1, 2, 3 }, { 1, 2, 4 } }) == flat_set<int>{ 1, 2 });
+	}
+
+	SECTION("the result has the comparator of the first container")
+	{
+		using Set = std::set<int, IntComparison>;
+		const auto start = SetOperations::longestCommonStart(std::vector<Set>{ Set({ 1, 2, 3 }, descending), Set({ 0, 2, 3 }, descending) });
+		CHECK(start.key_comp() == &descending);
+		CHECK(std::vector<int>(start.begin(), start.end()) == std::vector<int>{ 3, 2 });
+	}
 }
 
 TEST_CASE("uniqueElements", "[set_operations]")
@@ -88,6 +148,65 @@ TEST_CASE("uniqueElements", "[set_operations]")
 	CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(list) == std::list<int>{ 3, 2, 1 });
 	CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(std::deque<int>{ 1, 2, 1, 3, 2 }) == std::deque<int>{ 1, 3, 2 });
 	CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(Ints{}).empty());
+
+	SECTION("containers that hold no duplicates come back as they are")
+	{
+		const flat_set<int> flat{ 1, 2, 3 };
+		CHECK(&SetOperations::uniqueElements(flat) == &flat);
+		const flat_map<int, int> flatMap{ { 1, 2 } };
+		CHECK(&SetOperations::uniqueElements(flatMap) == &flatMap);
+		const std::map<int, int> map{ { 1, 2 } };
+		CHECK(&SetOperations::uniqueElements(map) == &map);
+
+		const std::unordered_set<int, hash_by_tens, equal_by_tens> unordered{ 1, 11, 21 };
+		CHECK(&SetOperations::uniqueElements<Order::KeepLastOccurrence>(unordered) == &unordered);
+
+		// A temporary is moved into the result
+		static_assert(std::is_same_v<decltype(SetOperations::uniqueElements(std::set<int>{})), std::set<int>>);
+		CHECK(SetOperations::uniqueElements(std::set<int>{ 2, 1 }) == std::set<int>{ 1, 2 });
+	}
+
+	SECTION("a multiset compares by its own comparator")
+	{
+		// operator< tells 11 from 12, the comparator doesn't
+		using ByTens = std::multiset<int, int_less_by_tens>;
+		const ByTens byTens{ 21, 11, 12, 22 };
+		CHECK(SetOperations::uniqueElements(byTens) == ByTens{ 11, 21 });
+		CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(byTens) == ByTens{ 12, 22 });
+
+		// The comparator tells apart what operator< of the items doesn't
+		struct item
+		{
+			int value;
+			int detail;
+			bool operator<(const item& other) const { return value < other.value; }
+		};
+		const auto byBoth = [](const item& left, const item& right) { return std::pair(left.value, left.detail) < std::pair(right.value, right.detail); };
+		const std::multiset<item, decltype(byBoth)> items({ { 1, 1 }, { 1, 2 }, { 1, 1 } }, byBoth);
+		CHECK(SetOperations::uniqueElements(items).size() == 2);
+
+		const std::multiset<int, IntComparison> byPointer({ 1, 2, 2, 3 }, descending);
+		const auto unique = SetOperations::uniqueElements(byPointer);
+		CHECK(Ints(unique.begin(), unique.end()) == Ints{ 3, 2, 1 });
+	}
+
+	SECTION("an unordered multiset compares by its own hash and equality")
+	{
+		const std::unordered_multiset<int, hash_by_tens, equal_by_tens> byTens{ 11, 12, 21 };
+		CHECK(SetOperations::uniqueElements(byTens).size() == 2);
+		CHECK(SetOperations::uniqueElements(std::unordered_multiset<int>{ 1, 2, 1 }) == std::unordered_multiset<int>{ 1, 2 });
+	}
+
+	SECTION("a multimap keeps different values of one key")
+	{
+		using ByTens = std::multimap<int, char, int_less_by_tens>;
+		const ByTens byTens{ { 11, 'b' }, { 12, 'a' }, { 13, 'b' }, { 21, 'b' } };
+		CHECK(SetOperations::uniqueElements(byTens) == ByTens{ { 11, 'b' }, { 12, 'a' }, { 21, 'b' } });
+		CHECK(SetOperations::uniqueElements<Order::KeepLastOccurrence>(byTens) == ByTens{ { 12, 'a' }, { 13, 'b' }, { 21, 'b' } });
+
+		using Unordered = std::unordered_multimap<int, char>;
+		CHECK(SetOperations::uniqueElements(Unordered{ { 1, 'a' }, { 1, 'b' }, { 1, 'a' } }) == Unordered{ { 1, 'a' }, { 1, 'b' } });
+	}
 }
 
 TEST_CASE("calculateDiff", "[set_operations]")
@@ -195,6 +314,32 @@ TEST_CASE("calculateDiff", "[set_operations]")
 		CHECK(ignoringCase.common_elements == Strings{ "abc" });
 	}
 
+	SECTION("the result has the comparator or hash of an argument")
+	{
+		using Set = std::set<int, IntComparison>;
+		const auto check = [](const auto& diff) {
+			CHECK(Ints(diff.common_elements.begin(), diff.common_elements.end()) == Ints{ 4, 3 });
+			CHECK(Ints(diff.elements_from_a_not_in_b.begin(), diff.elements_from_a_not_in_b.end()) == Ints{ 2, 1 });
+			CHECK(Ints(diff.elements_from_b_not_in_a.begin(), diff.elements_from_b_not_in_a.end()) == Ints{ 6, 5 });
+		};
+		const Ints a{ 1, 2, 3, 4 };
+		const Ints b{ 3, 4, 5, 6 };
+		const Set setA({ 1, 2, 3, 4 }, descending);
+		const Set setB({ 3, 4, 5, 6 }, descending);
+		check(SetOperations::calculateDiff(a, setB));
+		check(SetOperations::calculateDiff<Set, Ints, Set>(setA, b));
+		check(SetOperations::calculateDiff<Ints, Ints, Set>(a, b, &descending));
+		check(SetOperations::calculateDiff<Ints, Set, flat_set<int, IntComparison>>(a, setB));
+
+		// comp comes first: by_tens would drop one of the items from a
+		const auto diff = SetOperations::calculateDiff(Ints{ 11, 12 }, Set({ 20 }, by_tens), &descending);
+		CHECK(Ints(diff.elements_from_a_not_in_b.begin(), diff.elements_from_a_not_in_b.end()) == Ints{ 12, 11 });
+
+		using HashSet = std::unordered_set<int, size_t (*)(int)>;
+		const HashSet hashed({ 3, 4, 5 }, 0, [](int i) { return static_cast<size_t>(i); });
+		CHECK(SetOperations::calculateDiff(a, hashed).common_elements.size() == 2);
+	}
+
 	SECTION("the number of comparisons is not quadratic")
 	{
 		Ints a;
@@ -242,6 +387,35 @@ TEST_CASE("setTheoreticDifference", "[set_operations]")
 	SECTION("containers that differ")
 	{
 		CHECK(setTheoreticDifference<std::list>(std::deque<int>{ 2, 1 }, Ints{ 2 }) == std::list<int>{ 1 });
+		CHECK(setTheoreticDifference<std::vector>(std::set<int>{ 1, 2, 3 }, Ints{ 2 }) == Ints{ 1, 3 });
+		CHECK(setTheoreticDifference<std::vector>(Ints{ 3, 2, 1 }, std::set<int, std::greater<>>{ 1, 2 }) == Ints{ 3 });
+		CHECK(setTheoreticDifference<std::vector>(flat_set<int>{ 1, 2 }, std::unordered_multiset<int>{ 2, 2 }) == Ints{ 1 });
+		CHECK(setTheoreticDifference<std::vector>(std::list<std::string>{ "b", "a", "b" }, std::set<std::string>{ "a" }) == std::vector<std::string>{ "b" });
+		CHECK(setTheoreticDifference<std::vector>(std::vector<bool>{ true, false, true }, std::vector<bool>{ false }) == std::vector<bool>{ true });
+		CHECK(setTheoreticDifference<std::vector>(std::map<int, int>{ { 1, 1 }, { 2, 2 } }, std::map<int, int>{ { 1, 1 } }).size() == 1);
+	}
+
+	SECTION("any container for the result")
+	{
+		CHECK(setTheoreticDifference<std::set>(Ints{ 3, 1, 2, 3 }, Ints{ 2 }) == std::set<int>{ 1, 3 });
+		CHECK(setTheoreticDifference<flat_set>(Ints{ 3, 1, 2, 3 }, Ints{ 2 }) == flat_set<int>{ 1, 3 });
+		CHECK(setTheoreticDifference<std::unordered_set>(Ints{ 3, 1, 2, 3 }, Ints{ 2 }) == std::unordered_set<int>{ 1, 3 });
+		CHECK(setTheoreticDifference<one_parameter_vector>(Ints{ 3, 1, 2 }, Ints{ 2 }) == one_parameter_vector<int>{ 1, 3 });
+
+		// The comparator of the result: from the comparator argument, or else from a container
+		const auto toInts = [](const set_by_pointer<int>& set) { return Ints(set.begin(), set.end()); };
+		const set_by_pointer<int> byTens({ 11, 20 }, by_tens);
+		CHECK(toInts(setTheoreticDifference<set_by_pointer>(Ints{ 1, 2, 3 }, Ints{ 2 }, &descending)) == Ints{ 3, 1 });
+		CHECK(toInts(setTheoreticDifference<set_by_pointer>(Ints{ 11, 12, 13 }, byTens, &descending)) == Ints{ 13, 12 });
+		CHECK(toInts(setTheoreticDifference<set_by_pointer>(Ints{ 21, 11, 12, 13 }, byTens)) == Ints{ 12, 21 });
+	}
+
+	SECTION("a view leaves the items it refers to unchanged")
+	{
+		Ints items{ 3, 1, 2 };
+		CHECK(setTheoreticDifference<std::vector>(std::span<int>(items), Ints{ 2 }) == Ints{ 1, 3 });
+		CHECK(setTheoreticDifference<std::vector>(std::string_view("cab"), std::string("a")) == std::vector<char>{ 'b', 'c' });
+		CHECK(items == Ints{ 3, 1, 2 });
 	}
 
 	SECTION("the arguments stay unchanged")
@@ -337,6 +511,19 @@ TEST_CASE("add_item and container_aware_find", "[std_container_helpers]")
 		std::set<std::string> strings;
 		add_item(strings, item);
 		CHECK(strings.contains("a"));
+	}
+
+	SECTION("add_item prefers push_back")
+	{
+		struct both
+		{
+			std::string calls;
+			void push_back(int) { calls += 'p'; }
+			void insert(int) { calls += 'i'; }
+		};
+		both container;
+		add_item(container, 1);
+		CHECK(container.calls == "p");
 	}
 
 	SECTION("container_aware_find returns an iterator, for std::string too")

@@ -24,7 +24,7 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | `container/iterator_helpers.hpp` | Const forward iterator that retains its parent container and can check for the end without a second iterator, plus `cbegin`/`cend` factories. |
 | `container/multi_index.hpp`, `container/multimap_helpers.hpp` | `MultiIndexSet`, owning values uniquely by a primary member and indexing them non-uniquely by a secondary member, with primary, exact-secondary, and secondary-range lookup; includes mapped-value iterator adaptation. |
 | `container/ordered_containers.hpp` | Adapter for explicitly sorted sequence containers, adding lower-bound `find` and sorting. |
-| `container/set_operations.hpp` | Longest common prefix, stable/configurable deduplication, unordered set difference, three-way diff, and order-insensitive equality across compatible containers (sorting non-set inputs in place). |
+| `container/set_operations.hpp` | Longest common prefix, stable/configurable deduplication, unordered set difference, three-way diff, and order-insensitive equality across compatible containers. |
 | `container/std_container_helpers.hpp` | Begin/end pair macros, transparent `std::set` alias, and helpers that select `push_back` versus `insert` and member `find` versus `std::find`. |
 | `container/tracking_allocator.hpp` | Standard allocator wrapper that reports bytes currently allocated through that allocator instance. |
 | `container/vector2d.hpp` | Rectangular `vector<vector<T>>` convenience type with two-dimensional resize, row fill, width, and height. |
