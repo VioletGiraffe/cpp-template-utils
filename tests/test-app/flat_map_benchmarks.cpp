@@ -555,10 +555,10 @@ void benchmarkSmallRangesAtEnd()
 	}
 }
 
-// The container has capacity reserved for everything. Each round merges a container of eight entries into it, then inserts an entry
+// The container has capacity reserved for everything, times capacityFactor. Each round merges a container of eight entries into it, then inserts an entry
 // at the end, which reallocates if the merge has lost the reserved capacity.
-template <typename Container>
-void benchmarkMergesIntoReserved()
+template <typename Container, size_t capacityFactor>
+void benchmarkMerges()
 {
 	constexpr size_t roundCount = 8;
 	constexpr size_t mergedSize = 8;
@@ -587,7 +587,7 @@ void benchmarkMergesIntoReserved()
 			for (Container& container : containers)
 			{
 				if constexpr (Reservable<Container>)
-					container.reserve(totalCount);
+					container.reserve(totalCount * capacityFactor);
 				container.insert(entries.begin(), mergedBegin);
 			}
 			auto mergedPerRun = copyPerRun(meter, mergedOriginals);
@@ -606,6 +606,10 @@ void benchmarkMergesIntoReserved()
 		};
 	}
 }
+
+template <typename Container> void benchmarkMergesIntoReserved() { benchmarkMerges<Container, 1>(); }
+// Shows what it costs that a merge allocates the reserved capacity again
+template <typename Container> void benchmarkMergesIntoHuge() { benchmarkMerges<Container, 100>(); }
 
 // Reading an element of this range builds the entry anew every time
 template <typename Container>
@@ -721,6 +725,11 @@ TEST_CASE("Benchmark - flat bulk: merges into reserved", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(FLAT_AND_TREE_MAPS, benchmarkMergesIntoReserved);
 	RUN_FOR_EVERY_TYPE(SETS, benchmarkMergesIntoReserved);
+}
+
+TEST_CASE("Benchmark - flat bulk: merges into 100x reserved", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(FLAT_AND_TREE_MAPS, benchmarkMergesIntoHuge);
 }
 
 // Not the sets: flat_set reads every element of a range once

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../compiler/compiler_hints.h"
+
 #include <algorithm>
 #include <assert.h>
 #include <compare>
@@ -79,6 +81,17 @@ namespace FlatContainerInternal {
 	// False for a type that std::vector can neither copy nor move without a throw: such a throw while the vector grows damages its elements
 	template <typename T>
 	concept RelocatesSafely = std::is_nothrow_move_constructible_v<T> || std::is_copy_constructible_v<T>;
+
+	// The capacity to reserve before appending: by at least half, as std::vector grows, so that repeated small ranges don't reallocate every time
+	template <typename Vector>
+	[[nodiscard]] typename Vector::size_type capacity_for_append(const Vector& vector, typename Vector::size_type appended_count)
+	{
+		const auto required = vector.size() + appended_count;
+		const auto capacity = vector.capacity();
+		if (required <= capacity)
+			return capacity;
+		return std::max(required, std::min(capacity + capacity / 2, vector.max_size()));
+	}
 
 	template <typename Key, typename Compare>
 	[[nodiscard]] bool sorted_and_unique(const std::vector<Key>& keys, const Compare& compare)
@@ -582,12 +595,14 @@ public:
 	void insert(InputIterator first, InputIterator last)
 	{
 		if constexpr (std::forward_iterator<InputIterator>)
-			reserve(size() + static_cast<size_type>(std::distance(first, last)));
+			reserve_for_append(static_cast<size_type>(std::distance(first, last)));
 
 		begin_batch();
 		try {
-			for (; first != last; ++first)
-				append_unsorted((*first).first, (*first).second);
+			for (; first != last; ++first) {
+				auto&& entry = *first; // Read once: the iterator may compute it
+				append_unsorted(std::forward<decltype(entry)>(entry).first, std::forward<decltype(entry)>(entry).second);
+			}
 			end_batch();
 		} catch (...) {
 			if (batch_open()) // Closed when the throw has cleared the container
@@ -724,8 +739,9 @@ public:
 			incoming_values.reserve(count);
 		}
 		for (; first != last; ++first) {
-			incoming_keys.emplace_back((*first).first);
-			incoming_values.emplace_back((*first).second);
+			auto&& entry = *first; // Read once: the iterator may compute it
+			incoming_keys.emplace_back(std::forward<decltype(entry)>(entry).first);
+			incoming_values.emplace_back(std::forward<decltype(entry)>(entry).second);
 		}
 		assert(std::is_sorted(incoming_keys.begin(), incoming_keys.end(), _compare));
 		merge_sorted(std::move(incoming_keys), std::move(incoming_values));
@@ -830,6 +846,14 @@ private:
 			operation();
 		else
 			clear_on_throw(operation);
+	}
+
+	void reserve_for_append(size_type count)
+	{
+		relocate([&] {
+			_keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count));
+			_values.reserve(FlatContainerInternal::capacity_for_append(_values, count));
+		});
 	}
 
 	// For the handler of a failed append: true when it can't have damaged any existing entry
@@ -1058,8 +1082,8 @@ private:
 
 		std::vector<Key> merged_keys;
 		std::vector<Mapped> merged_values;
-		merged_keys.reserve(size() + incoming_keys.size());
-		merged_values.reserve(size() + incoming_values.size());
+		merged_keys.reserve(std::max(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
+		merged_values.reserve(std::max(size() + incoming_values.size(), _values.capacity()));
 
 		auto append_existing = [&](size_type index) {
 			merged_keys.emplace_back(std::move(_keys[index]));
@@ -1166,7 +1190,7 @@ private:
 
 	std::vector<Key> _keys;
 	std::vector<Mapped> _values;
-	[[no_unique_address]] Compare _compare{};
+	NO_UNIQUE_ADDRESS Compare _compare{};
 	// While a batch is open, only the prefix before _batch_start is ordered and searchable.
 	size_type _batch_start = no_batch;
 };
@@ -1392,7 +1416,7 @@ public:
 	void insert(InputIterator first, InputIterator last)
 	{
 		if constexpr (std::forward_iterator<InputIterator>)
-			reserve(size() + static_cast<size_type>(std::distance(first, last)));
+			reserve_for_append(static_cast<size_type>(std::distance(first, last)));
 
 		begin_batch();
 		try {
@@ -1586,6 +1610,8 @@ private:
 			clear_on_throw(operation);
 	}
 
+	void reserve_for_append(size_type count) { relocate([&] { _keys.reserve(FlatContainerInternal::capacity_for_append(_keys, count)); }); }
+
 	// For the handler of a failed append: true when it can't have damaged any existing key
 	[[nodiscard]] bool existing_keys_intact(size_type original_size, size_type appended_count) const noexcept
 	{
@@ -1745,7 +1771,7 @@ private:
 		}
 
 		std::vector<Key> merged_keys;
-		merged_keys.reserve(size() + incoming_keys.size());
+		merged_keys.reserve(std::max(size() + incoming_keys.size(), _keys.capacity())); // The caller may have reserved more
 
 		auto append_incoming = [&](size_type index) {
 			if (merged_keys.empty() || _compare(merged_keys.back(), incoming_keys[index]))
@@ -1786,7 +1812,7 @@ private:
 	}
 
 	std::vector<Key> _keys;
-	[[no_unique_address]] Compare _compare{};
+	NO_UNIQUE_ADDRESS Compare _compare{};
 	// While a batch is open, only the prefix before _batch_start is ordered and searchable.
 	size_type _batch_start = no_batch;
 };

@@ -197,3 +197,12 @@ The key and the value have the same type. "One of many" looks up in a random one
     | Every 8th, 10'000 | 1.16 | 0.84 | 0.89 | 0.94 |
 
   - Cost against the replaced loop: about 0.06 ns per entry in `flat_map` from 1000 entries when the pattern is regular, so that the CPU predicts it.
+- **Capacity kept and grown by half** (2026-12)
+  - Slow: `insert(first, last)` reserved exactly what the range needed, so every range reallocated. A merge that interleaves entries dropped the reserved capacity.
+  - Fix: a range that doesn't fit grows the capacity by at least half; a merge reserves the old capacity again.
+  - Ranges of ten entries at the end: nothing at 16 entries, 1.2-1.3x faster at 128, 2.8-3.7x at 1000, 10-22x at 10'000.
+  - Eight merges into reserved capacity, with an insertion at the end after each: 1.1-1.8x.
+  - Cost: a merge allocates the reserved capacity again, however little of it is used. With 100 times more than needed, `flat_map` reads 0.42x at 10'000 `int` entries and 0.48x at 1000 strings, about 20 us per merge; 0.78-1.4x at the other sizes.
+- **Elements of a range read once** (2026-12)
+  - Slow: `flat_map` read every element twice, once for the key and once for the value. An iterator that builds its entries built each one twice.
+  - Range of computed entries: 1.4-1.8x faster for strings, no clear change for `int`.

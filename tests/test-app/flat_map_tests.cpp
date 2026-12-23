@@ -16,6 +16,7 @@ RESTORE_COMPILER_WARNINGS
 #include <limits>
 #include <map>
 #include <memory>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -3059,4 +3060,125 @@ TEST_CASE("flat_set::insert builds the key from any type that can construct it",
 	relocated.shrink_to_fit();
 	CHECK(relocated.insert(std::string_view(relocated.front()).substr(1)).second);
 	CHECK((relocated.keys() == std::vector<std::string>{ "ab", "xab" }));
+}
+
+TEST_CASE("flat containers read every element of a range once", "[flat-map][flat-set]")
+{
+	int reads = 0;
+	// counted_move can't be copied: an entry built by the iterator must be moved into the map
+	const auto entries = std::views::iota(0, 5) | std::views::transform([&reads](int key) { ++reads; return std::pair<int, counted_move>(key, counted_move(key * 10)); });
+
+	const auto check = [&](const flat_map<int, counted_move>& map) {
+		CHECK(reads == 5);
+		CHECK((map.keys() == std::vector<int>{ 0, 1, 2, 3, 4 }));
+		CHECK(map.at(4).value == 40);
+	};
+
+	SECTION("insert")
+	{
+		flat_map<int, counted_move> map;
+		map.insert(entries.begin(), entries.end());
+		check(map);
+	}
+
+	SECTION("insert_sorted")
+	{
+		flat_map<int, counted_move> map;
+		map.insert_sorted(entries.begin(), entries.end());
+		check(map);
+	}
+
+	SECTION("elements of an ordinary range are copied, elements behind a move iterator are moved")
+	{
+		std::vector<std::pair<std::string, std::string>> source{ { "a", "1" }, { "b", "2" } };
+		flat_map<std::string, std::string> map(source.begin(), source.end());
+		map.insert_sorted(source.begin(), source.end());
+		CHECK((source == std::vector<std::pair<std::string, std::string>>{ { "a", "1" }, { "b", "2" } }));
+
+		std::vector<std::pair<int, counted_move>> movable;
+		movable.emplace_back(1, counted_move(10));
+		flat_map<int, counted_move> moved(std::make_move_iterator(movable.begin()), std::make_move_iterator(movable.end()));
+		CHECK(moved.at(1).value == 10);
+	}
+}
+
+TEST_CASE("flat containers keep their reserved capacity when a merge interleaves entries", "[flat-map][flat-set]")
+{
+	flat_map<int, int> map{ { 1, 10 }, { 5, 50 } };
+	flat_set<int> set{ 1, 5 };
+	map.reserve(100);
+	set.reserve(100);
+
+	map.merge({ { 3, 30 } });
+	set.merge({ 3 });
+	CHECK((map.keys() == std::vector<int>{ 1, 3, 5 }));
+	CHECK((map.values() == std::vector<int>{ 10, 30, 50 }));
+	CHECK((set.keys() == std::vector<int>{ 1, 3, 5 }));
+	CHECK(map.keys().capacity() >= 100);
+	CHECK(map.values().capacity() >= 100);
+	CHECK(set.keys().capacity() >= 100);
+
+	// A batch and a sorted range end in the same merge
+	const std::vector<std::pair<int, int>> entries{ { 2, 20 }, { 4, 40 } };
+	const std::vector<int> keys{ 2, 4 };
+	map.insert(entries.begin(), entries.begin() + 1);
+	map.insert_sorted(entries.begin() + 1, entries.end());
+	set.insert(keys.begin(), keys.begin() + 1);
+	set.insert_sorted(keys.begin() + 1, keys.end());
+	CHECK((map.keys() == std::vector<int>{ 1, 2, 3, 4, 5 }));
+	CHECK((set.keys() == std::vector<int>{ 1, 2, 3, 4, 5 }));
+	CHECK(map.keys().capacity() >= 100);
+	CHECK(map.values().capacity() >= 100);
+	CHECK(set.keys().capacity() >= 100);
+}
+
+TEST_CASE("flat containers don't reallocate for every small range inserted", "[flat-map][flat-set]")
+{
+	constexpr int range_count = 200;
+	constexpr int range_size = 10;
+
+	flat_map<int, int> map;
+	flat_set<int> set;
+	int map_reallocations = 0;
+	int set_reallocations = 0;
+	for (int range = 0; range < range_count; ++range) {
+		const auto keys = std::views::iota(range * range_size, (range + 1) * range_size);
+		const auto entries = keys | std::views::transform([](int key) { return std::pair<int, int>(key, key); });
+		const auto map_capacity = map.keys().capacity();
+		const auto set_capacity = set.keys().capacity();
+
+		map.insert(entries.begin(), entries.end());
+		set.insert(keys.begin(), keys.end());
+		map_reallocations += map.keys().capacity() != map_capacity ? 1 : 0;
+		set_reallocations += set.keys().capacity() != set_capacity ? 1 : 0;
+	}
+
+	CHECK(map.size() == size_t{ range_count * range_size });
+	CHECK(set.size() == size_t{ range_count * range_size });
+	// Growing by half reaches 2000 entries in 14 allocations
+	CHECK(map_reallocations <= 20);
+	CHECK(set_reallocations <= 20);
+}
+
+TEST_CASE("a comparator without state takes no space in the flat containers", "[flat-map][flat-set]")
+{
+	static_assert(sizeof(flat_map<int, int>) == 2 * sizeof(std::vector<int>) + sizeof(size_t));
+	static_assert(sizeof(flat_set<int>) == sizeof(std::vector<int>) + sizeof(size_t));
+
+	// The comparator shares its address with another member, which copying and swapping it must not overwrite
+	flat_map<int, int> map{ { 1, 10 }, { 2, 20 } };
+	flat_map<int, int> other_map{ { 3, 30 } };
+	map.swap(other_map);
+	CHECK((map.keys() == std::vector<int>{ 3 }));
+	CHECK((other_map.values() == std::vector<int>{ 10, 20 }));
+	map = other_map;
+	CHECK(map == other_map);
+
+	flat_set<int> set{ 1, 2 };
+	flat_set<int> other_set{ 3 };
+	set.swap(other_set);
+	CHECK((set.keys() == std::vector<int>{ 3 }));
+	CHECK((other_set.keys() == std::vector<int>{ 1, 2 }));
+	set = other_set;
+	CHECK(set == other_set);
 }
