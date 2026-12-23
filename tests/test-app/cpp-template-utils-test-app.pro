@@ -74,4 +74,5 @@ SOURCES += \
 	rapidhash_tests.cpp \
 	heap_optional_tests.cpp \
 	on_scope_exit_tests.cpp \
+	string_helpers_tests.cpp \
 	random_tests.cpp

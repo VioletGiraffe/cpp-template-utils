@@ -11,6 +11,7 @@ RESTORE_COMPILER_WARNINGS
 
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <variant>
 
 TEST_CASE("index_for_type", "[tuple]") {
@@ -48,6 +49,8 @@ TEST_CASE("for_each", "[tuple]") {
 			using ItemType = remove_cv_and_reference_t<decltype(item)>;
 			if constexpr (std::is_floating_point_v<ItemType>)
 				item += 2.5f;
+			else if constexpr (std::is_same_v<ItemType, std::string>)
+				item << 1;
 			else
 				item += 1;
 		});

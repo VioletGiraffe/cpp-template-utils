@@ -33,6 +33,7 @@ add_executable(${TARGET_NAME}
 	test-app/rapidhash_tests.cpp
 	test-app/heap_optional_tests.cpp
 	test-app/on_scope_exit_tests.cpp
+	test-app/string_helpers_tests.cpp
 	test-app/random_tests.cpp
 )
 

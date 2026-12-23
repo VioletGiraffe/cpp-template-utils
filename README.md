@@ -55,7 +55,7 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | Header | Facility |
 |---|---|
 | `regex/regex_helpers.hpp` | Callback-driven regex replacement and replacement of a selected capture within one match. |
-| `string/string_helpers.hpp` | Single-character string comparison and stream-like/numeric append operators for standard strings. |
+| `string/string_helpers.hpp` | Operators for `std::string`: `==` with a single character, `<<` appending text, a character or a number, and `+` appending a number. |
 
 ### Storage, representation, and lifetime
 
