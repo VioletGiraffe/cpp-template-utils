@@ -2,6 +2,7 @@
 
 // std::optional has very limited constexpr support in C++20 and earlier standards.
 // This is a consteval class that implements std::optional interface for use in compile-time calculations.
+// consteval is intentional: compiler bugs have left constexpr functions to run at runtime where they should not have
 
 template <typename T>
 class optional_consteval {

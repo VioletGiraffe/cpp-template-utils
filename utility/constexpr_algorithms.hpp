@@ -81,6 +81,7 @@ constexpr void constexpr_for_fold([[maybe_unused]] Functor&& f) noexcept
 		::constexpr_algorithms_detail::constexpr_for_fold_impl<First>(f, std::make_index_sequence<Last - First>{});
 }
 
+// A macro, to switch implementations quickly when a compiler has problems with one
 #define static_for constexpr_for_fold
 
 // Calls f.template operator()<value>() if value is in [first, last). Returns whether it was called. f must not return a value.

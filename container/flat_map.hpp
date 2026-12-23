@@ -471,6 +471,7 @@ namespace FlatContainerInternal {
 			relocate([&] { this->shrink_entries_to_fit(); });
 		}
 
+		// Braces construct a Key: with std::string keys, contains({ "a", "b" }) takes the literals as the begin and end of one string, as in std::set
 		template <typename Query = Key>
 		[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
 
@@ -1543,6 +1544,7 @@ private:
 				}
 			}
 
+			// A value moved from another entry is lost if appending it to a full map throws: only with a type that can be copied and whose move can throw
 			try {
 				_keys.emplace(_keys.begin() + static_cast<difference_type>(index), std::forward<decltype(new_key)>(new_key));
 				_values.emplace(_values.begin() + static_cast<difference_type>(index), std::forward<MappedArguments>(mapped_arguments)...);

@@ -41,6 +41,7 @@ An operation that throws leaves the container unchanged, or empty if existing en
 - **During a batch:** it stays open while the entries from before `begin_batch()` are intact, so `abort_batch()` can still restore them. If the container was cleared, the batch is closed; `batch_open()` tells the two apart.
 - **`merge()`:** the source is empty after a throw, also when the destination is unchanged.
 - **`insert_or_assign()` on an existing key:** if assigning the mapped value throws, that value is left as its own assignment operator leaves it.
+- **A value moved from another entry of the same map** (`map.try_emplace(key, std::move(map[other]))`) can be lost when the insertion fails: only if it appends to a full map, and the value type can be copied but its move can throw.
 
 A moved-from container is empty and has no open batch. Its comparator has been moved too: if that leaves the comparator unusable, as with `std::function`, assign a new container before using it again.
 
@@ -53,6 +54,7 @@ An argument of another type than the key is handled by these rules:
 - **The comparator has no `is_transparent`:** the argument is converted to the key type once, implicitly, and the converted key is used. A comparator that accepts other types itself needs the tag.
 - **Transparent comparator, lookup:** the argument is compared as it is. With the default `std::less<>`, `std::greater<>` and their `std::ranges` counterparts, signed and unsigned integers are compared by value. One query can match several keys; `equal_range()`, `count()` and `erase()` cover all of them.
 - **Transparent comparator, insertion:** a number is converted first when the key is a number. Any other argument is searched for as it is and converted only when inserted, so the converted key must belong at the same place.
+- **Braces** construct a key: `contains({ 1, 2 })` works for a key with two fields. With `std::string` keys, `contains({ "a", "b" })` takes the literals as the begin and end of one string, which is undefined behavior, as in `std::set`.
 
 Comparing two containers ignores `Compare`: `operator==` and `operator<=>` use the stored elements' own `==` and `<=>`, falling back to `<`, as `std::map` and `std::set` do. Each is absent when a stored type lacks the operator it needs, so a comparator-only key leaves the containers neither equality- nor three-way-comparable.
 

@@ -7,6 +7,7 @@
 #include <type_traits>
 #include <utility>
 
+// consteval is intentional here, see optional_consteval.hpp
 namespace pack {
 
 	template <size_t index, typename... Args>
