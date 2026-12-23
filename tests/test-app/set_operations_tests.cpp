@@ -6,8 +6,14 @@ RESTORE_COMPILER_WARNINGS
 
 #include "container/set_operations.hpp"
 
+#include <cctype>
+#include <deque>
+#include <functional>
+#include <list>
 #include <set>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 TEST_CASE("longestCommonStart", "[set_operations]")
@@ -130,4 +136,112 @@ TEST_CASE("calculateDiff", "[set_operations]")
 		CHECK(diff.elements_from_b_not_in_a == Ints{ 3 });
 		CHECK(diff.common_elements == Ints{ 2 });
 	}
+}
+
+TEST_CASE("setTheoreticDifference", "[set_operations]")
+{
+	using Ints = std::vector<int>;
+	using SetOperations::setTheoreticDifference;
+
+	CHECK(setTheoreticDifference<std::vector>(Ints{ 3, 1, 2 }, Ints{ 2 }) == Ints{ 1, 3 });
+	CHECK(setTheoreticDifference<std::vector>(Ints{ 1, 2 }, Ints{ 2, 1, 3 }).empty());
+	CHECK(setTheoreticDifference<std::vector>(Ints{ 2, 1 }, Ints{}) == Ints{ 1, 2 });
+	CHECK(setTheoreticDifference<std::vector>(Ints{}, Ints{ 1 }).empty());
+
+	SECTION("duplicates don't count")
+	{
+		CHECK(setTheoreticDifference<std::vector>(Ints{ 1, 1, 2 }, Ints{ 1 }) == Ints{ 2 });
+		CHECK(setTheoreticDifference<std::vector>(Ints{ 2, 1, 2 }, Ints{ 1, 1 }) == Ints{ 2 });
+		CHECK(setTheoreticDifference<std::vector>(Ints{ 2, 1, 2 }, Ints{}) == Ints{ 1, 2 });
+	}
+
+	SECTION("the comparator decides which items are equal, and their order")
+	{
+		CHECK(setTheoreticDifference<std::vector>(Ints{ 1, 2, 3 }, Ints{ 2 }, std::greater<>{}) == Ints{ 3, 1 });
+
+		const auto lessIgnoringCase = [](char left, char right) { return std::tolower(static_cast<unsigned char>(left)) < std::tolower(static_cast<unsigned char>(right)); };
+		CHECK(setTheoreticDifference<std::vector>(std::string("bAa"), std::string("a"), lessIgnoringCase) == std::vector<char>{ 'b' });
+	}
+
+	SECTION("containers that differ")
+	{
+		CHECK(setTheoreticDifference<std::list>(std::deque<int>{ 2, 1 }, Ints{ 2 }) == std::list<int>{ 1 });
+	}
+
+	SECTION("the arguments stay unchanged")
+	{
+		const Ints a{ 3, 1, 1 };
+		const Ints b{ 2, 1 };
+		CHECK(setTheoreticDifference<std::vector>(a, b) == Ints{ 3 });
+		CHECK(a == Ints{ 3, 1, 1 });
+		CHECK(b == Ints{ 2, 1 });
+	}
+}
+
+TEST_CASE("is_equal_sets", "[set_operations]")
+{
+	using Ints = std::vector<int>;
+	using SetOperations::is_equal_sets;
+
+	CHECK(is_equal_sets(Ints{}, Ints{}));
+	CHECK(is_equal_sets(Ints{ 3, 1, 2 }, Ints{ 1, 2, 3 }));
+	CHECK_FALSE(is_equal_sets(Ints{ 1, 2, 3 }, Ints{ 1, 2, 4 }));
+	CHECK_FALSE(is_equal_sets(Ints{ 1, 2 }, Ints{ 1, 2, 3 }));
+	CHECK_FALSE(is_equal_sets(Ints{ 1, 2, 3 }, Ints{ 1, 2 }));
+	CHECK_FALSE(is_equal_sets(Ints{ 1, 2, 3 }, Ints{ 2, 3 }));
+	CHECK_FALSE(is_equal_sets(Ints{}, Ints{ 1 }));
+	CHECK_FALSE(is_equal_sets(Ints{ 1 }, Ints{}));
+
+	SECTION("duplicates don't count")
+	{
+		CHECK(is_equal_sets(Ints{ 1, 1, 2 }, Ints{ 1, 2 }));
+		CHECK(is_equal_sets(Ints{ 1, 1, 2 }, Ints{ 2, 1, 2 }));
+		CHECK_FALSE(is_equal_sets(Ints{ 1, 1 }, Ints{ 1, 2 }));
+	}
+
+	SECTION("the order of a set doesn't matter")
+	{
+		const std::set<int> ascending{ 1, 2, 3 };
+		const std::set<int, std::greater<>> descending{ 1, 2, 3 };
+		CHECK(is_equal_sets(ascending, descending));
+		CHECK(is_equal_sets(descending, Ints{ 2, 1, 3 }));
+		CHECK(is_equal_sets(ascending, Ints{ 2, 1, 3 }, std::greater<>{}));
+		CHECK(is_equal_sets(std::unordered_set<int>{ 3, 2, 1 }, std::multiset<int>{ 1, 1, 2, 3 }));
+		CHECK_FALSE(is_equal_sets(descending, Ints{ 2, 1, 4 }));
+	}
+
+	SECTION("items that the sort order doesn't tell apart")
+	{
+		using Pairs = std::vector<std::pair<int, int>>;
+		const auto byFirst = [](const auto& left, const auto& right) { return left.first < right.first; };
+		CHECK(is_equal_sets(Pairs{ { 1, 1 }, { 1, 2 } }, Pairs{ { 1, 2 }, { 1, 1 } }, byFirst));
+		CHECK(is_equal_sets(Pairs{ { 2, 0 }, { 1, 1 }, { 1, 2 }, { 1, 1 } }, Pairs{ { 1, 2 }, { 1, 1 }, { 2, 0 } }, byFirst));
+		// An item without an equal one, in either container
+		CHECK_FALSE(is_equal_sets(Pairs{ { 1, 1 }, { 1, 2 } }, Pairs{ { 1, 1 }, { 1, 1 } }, byFirst));
+		CHECK_FALSE(is_equal_sets(Pairs{ { 1, 1 }, { 1, 1 } }, Pairs{ { 1, 1 }, { 1, 2 } }, byFirst));
+	}
+
+	SECTION("the arguments stay unchanged")
+	{
+		const Ints a{ 3, 1, 2 };
+		Ints b{ 2, 3, 1 };
+		CHECK(is_equal_sets(a, b));
+		CHECK(a == Ints{ 3, 1, 2 });
+		CHECK(b == Ints{ 2, 3, 1 });
+	}
+
+	SECTION("an exception from a comparator reaches the caller")
+	{
+		struct failure {};
+		const auto throwing = [](int, int) -> bool { throw failure{}; };
+		CHECK_THROWS_AS(is_equal_sets(Ints{ 1, 2 }, Ints{ 1, 2 }, throwing), failure);
+		CHECK_THROWS_AS(is_equal_sets(Ints{ 1 }, Ints{ 1 }, std::less<>{}, throwing), failure);
+	}
+
+	SECTION("a comparator with a non-const call operator")
+	{
+		CHECK(is_equal_sets(Ints{ 2, 1 }, Ints{ 1, 2 }, [calls = 0](int left, int right) mutable { return ++calls > 0 && left < right; }));
+	}
+
+	CHECK(is_equal_sets(std::vector<std::string>{ "b", "a" }, std::set<std::string>{ "a", "b" }));
 }

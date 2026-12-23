@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <memory>
+#include <ranges>
 #include <set>
 #include <type_traits>
 #include <vector>
@@ -121,6 +123,31 @@ template <typename ItemType>
 template <typename ItemType>
 void uniqueElements(const std::set<ItemType>&&) = delete;
 
+namespace detail {
+	template <class ContainerType, typename Comparator>
+	[[nodiscard]] std::vector<const typename ContainerType::value_type*> sortedPointers(const ContainerType& c, Comparator& comp)
+	{
+		static_assert(std::is_reference_v<decltype(*c.begin())>,
+			"The iterators must refer to stored items: std::vector<bool> and flat_map return temporaries");
+
+		std::vector<const typename ContainerType::value_type*> pointers;
+		pointers.reserve(c.size());
+		for (const auto& item: c)
+			pointers.push_back(std::addressof(item));
+
+		const auto pointeeLess = [&comp](const auto* left, const auto* right) { return comp(*left, *right); };
+		if (!std::is_sorted(pointers.begin(), pointers.end(), pointeeLess))
+			std::sort(pointers.begin(), pointers.end(), pointeeLess);
+
+		return pointers;
+	}
+} // namespace detail
+
+//
+// Returns the items of c1 that are not in c2, each of them once, ordered by comp.
+// Items that comp does not tell apart count as the same item: which of them is returned is unspecified.
+//
+
 template <template<typename...> class OutputContainerType, class ContainerType1, class ContainerType2, typename ComparatorType = std::less<>>
 [[nodiscard]] OutputContainerType<typename ContainerType1::value_type, std::allocator<typename ContainerType1::value_type>>
  setTheoreticDifference(
@@ -128,11 +155,19 @@ template <template<typename...> class OutputContainerType, class ContainerType1,
 	ContainerType2 c2,
 	ComparatorType comp = ComparatorType{})
 {
+	static_assert(std::is_same_v<typename ContainerType1::value_type, typename ContainerType2::value_type>, "The comparator may order two item types differently: convert one of them");
+	static_assert(std::random_access_iterator<typename ContainerType1::iterator> && std::random_access_iterator<typename ContainerType2::iterator>,
+		"std::sort needs random access iterators");
+	static_assert(!std::ranges::enable_view<ContainerType1> && !std::ranges::enable_view<ContainerType2>,
+		"A copy of a view refers to the caller's items, and they would be reordered and moved from");
+
 	OutputContainerType<typename ContainerType1::value_type, std::allocator<typename ContainerType1::value_type>> result;
 	std::sort(c1.begin(), c1.end(), comp);
 	std::sort(c2.begin(), c2.end(), comp);
 
-	std::set_difference(cbegin_to_end(c1), cbegin_to_end(c2), std::inserter(result, result.end()), comp);
+	// std::set_difference subtracts the numbers of occurrences: with duplicates in c1, an item of c2 could remain
+	const auto uniqueEnd = std::unique(c1.begin(), c1.end(), [&comp](const auto& left, const auto& right) { return !comp(left, right); });
+	std::set_difference(c1.begin(), uniqueEnd, c2.begin(), c2.end(), std::inserter(result, result.end()), comp);
 
 	return result;
 }
@@ -171,19 +206,42 @@ template <class ContainerType1, class ContainerType2, class ResultContainerType 
 	return diff;
 }
 
-template <template<typename...> class C1, template<typename...> class C2, typename... T1s, typename... T2s, typename SortComp = std::less<>, typename EqualComp = std::equal_to<>>
-[[nodiscard]] bool is_equal_sets(C1<T1s...>& c1, C2<T2s...>& c2, [[maybe_unused]] SortComp&& sortComp = {}, EqualComp&& eqComp = {}) noexcept
+//
+// True if every item of each container has an equal one in the other: neither the order nor the number of duplicates matters.
+// Items that are equal by eqComp must be equivalent by sortComp. The reverse is not required, but slow:
+// up to quadratic in the number of items, duplicates included, that sortComp does not tell apart.
+//
+
+template <class ContainerType1, class ContainerType2, typename SortComp = std::less<>, typename EqualComp = std::equal_to<>>
+[[nodiscard]] bool is_equal_sets(const ContainerType1& c1, const ContainerType2& c2, SortComp sortComp = {}, EqualComp eqComp = {})
 {
-	if (c1.size() != c2.size())
-		return false;
+	static_assert(std::is_same_v<typename ContainerType1::value_type, typename ContainerType2::value_type>, "The comparator may order two item types differently: convert one of them");
 
-	if constexpr (!std::is_same_v<C1<int>, std::set<int>>)
-		std::sort(begin_to_end(c1), sortComp);
+	const auto pointers1 = detail::sortedPointers(c1, sortComp);
+	const auto pointers2 = detail::sortedPointers(c2, sortComp);
 
-	if constexpr (!std::is_same_v<C2<int>, std::set<int>>)
-		std::sort(begin_to_end(c2), sortComp);
+	const auto endOfEquivalent = [&sortComp](auto first, auto end) {
+		return std::find_if(first, end, [&sortComp, first](const auto* item) { return sortComp(**first, *item); });
+	};
 
-	return std::equal(cbegin_to_end(c1), cbegin_to_end(c2), eqComp);
+	auto first1 = pointers1.begin();
+	auto first2 = pointers2.begin();
+	while (first1 != pointers1.end() && first2 != pointers2.end())
+	{
+		const auto last1 = endOfEquivalent(first1, pointers1.end());
+		const auto last2 = endOfEquivalent(first2, pointers2.end());
+
+		const bool equal =
+			std::all_of(first1, last1, [&](const auto* item1) { return std::any_of(first2, last2, [&](const auto* item2) { return eqComp(*item1, *item2); }); }) &&
+			std::all_of(first2, last2, [&](const auto* item2) { return std::any_of(first1, last1, [&](const auto* item1) { return eqComp(*item1, *item2); }); });
+		if (!equal)
+			return false;
+
+		first1 = last1;
+		first2 = last2;
+	}
+
+	return first1 == pointers1.end() && first2 == pointers2.end();
 }
 
 } // namespace SetOperations
