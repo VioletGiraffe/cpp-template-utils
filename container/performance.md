@@ -131,3 +131,60 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 - MSVC 19.52 on an i5-12600K: random insert and erase (through `std::next`, not `nth()`) from 10'000 elements up run 3-4% slower than with the hot members left to the inliner and a bound-checked iterator fast path, although the `std::advance` walk that dominates both cases is shorter now.
   - Not code placement: 0-48 bytes of nop ahead of the loop move either build by 2-6% and keep the gap.
   - Next step: VTune on the walk.
+
+## flat_map and flat_set
+
+Measured with `tests/test-app/flat_map_benchmarks.cpp`; its header has the run command and the entry types.
+All figures (2026-12) are MSVC 19.52 on an i5-12600K, pinned to the P-cores, Release build: 15 samples, two interleaved passes, the mean of the fastest third, then the faster pass.
+Containers whose code did not change between two builds read 0.91-1.09x in 90% of the cases, and a few read 1.5x off or more: a difference within that range, or in one size only, means nothing.
+
+### Against the standard maps
+
+A figure is the other container's time over `flat_map`'s: above 1, `flat_map` is faster. A range spans the sizes of its column.
+The key and the value have the same type. "One of many" looks up in a random one of 7'800 to 500'000 small containers, mostly outside the L2 cache; the other lookups use one container that stays in the cache.
+
+| Case | Type | `std::map`: 1-16 | 32-256 | 1000, 10'000 | `std::unordered_map`: 1-16 | 32-256 | 1000, 10'000 |
+|---|---|---|---|---|---|---|---|
+| Find a present key | `int` | 0.54-0.97 | 0.80-0.93 | 1.0-1.4 | 0.13-1.3 | 0.09-0.17 | 0.08-0.09 |
+| | string | 0.80-0.99 | 0.95-1.02 | 1.0-1.2 | 0.68-2.0 | 0.43-0.71 | 0.33-0.40 |
+| Find in one of many, 1-64 entries | `int` | 1.4-2.2 | 2.3 | | 0.73-2.1 | 0.59 | |
+| | string | 1.2-1.7 | 1.6 | | 0.71-1.5 | 0.68 | |
+| Iteration | `int` | 1.4-6.7 | 6.0-7.9 | 6.5-14 | 0.83-1.8 | 2.3-3.0 | 2.7-7.0 |
+| | string | 1.2-2.7 | 2.1-4.4 | 4.3-5.3 | 0.85-1.3 | 1.1-2.9 | 2.7-3.3 |
+| Copy construction | `int` | 1.2-8.9 | 16-110 | 220-280 | 1.7-18 | 17-91 | 200-270 |
+| | string | 1.0-1.5 | 1.6-2.0 | 1.6 | 1.4-1.9 | 1.9-2.4 | 2.0 |
+| Fill from a range | `int` | 0.63-2.8 | 3.2-4.4 | 2.7-5.9 | 0.87-6.4 | 3.9-5.0 | 1.0-3.4 |
+| | string | 0.69-1.2 | 1.0-1.3 | 1.3 | 0.99-1.4 | 1.1-1.2 | 0.82-0.92 |
+| Fill by single insertions | `int` | 0.61-1.0 | 1.3-2.0 | 0.50-1.3 | 0.69-2.6 | 1.9-2.2 | 0.20-0.78 |
+| | string | 0.76-0.94 | 0.67-0.88 | 0.06-0.34 | 0.92-1.4 | 0.60-1.1 | 0.04-0.25 |
+| Erase an entry and insert it again | `int` | 2.2-4.5 | 2.1-2.8 | 0.24-1.4 | 1.3-4.7 | 0.86-1.2 | 0.06-0.44 |
+| | string | 1.2-1.3 | 0.52-1.1 | 0.03-0.19 | 0.93-1.9 | 0.28-0.75 | 0.01-0.09 |
+
+- `erase_if` of a random half is 11-21x faster than on `std::map` for `int`, 1.6-1.7x for strings.
+- `flat_set` against `std::set`: the same picture. Filling is relatively faster (1.4-9.8x from a range), erasing and inserting too (up to 5.7x for `int`).
+- A vector of pairs in no order, searched from the front, finds a present key faster up to about 128 `int` or 16 string entries.
+- Suits:
+  - data that is mostly iterated or copied, at any size
+  - many small containers
+  - containers that change one entry at a time, up to about 1000 `int` or 32 string entries
+- Does not suit:
+  - large containers that keep changing one entry at a time
+  - filling with strings by single insertions: use a range or a batch
+  - lookups alone, from about 16 entries: `std::unordered_map` is faster
+
+### Improvements
+
+- **Batch sort and merge by the comparator alone** (2026-12)
+  - Slow: sorting and merging also compared keys with `==`.
+  - Fix: a stable sort, and a merge that uses the comparator only.
+  - `flat_map`: filling from a range 1.1-1.5x faster from 32 entries, a range into a filled map 1.15-1.4x from 128.
+- **No `try` block for types whose move can't throw** (2026-12)
+  - Slow: MSVC doesn't inline a function that has a `try` block, not even with `__forceinline`. Every `erase` made one more call, with its arguments in memory.
+  - Fix: `move_entries()`, `insert_key()` and `append_key()` have the block only for the types that need it.
+  - Erasing and inserting in `flat_set<int>`: 1.75x faster at 1 entry, 1.2x at 16, nothing from 64 up. Strings and `flat_map`: no clear change.
+
+### Open leads
+
+- `erase_if` on `flat_set<int>` runs at 0.69-0.79x of its speed before the exception guarantees, up to 1000 entries: about 0.2 ns per entry.
+  - A plain loop in place of the nested one restores it, but read up to 1.6x slower at 10'000 entries, where the branch on the predicate is hard to predict and the readings of every version vary by 1.3x.
+  - Next step: a loop without a branch per entry for trivially copyable keys, as in `chunked_deque::remove_if`.

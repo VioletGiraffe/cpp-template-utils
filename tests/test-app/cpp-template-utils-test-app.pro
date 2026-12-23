@@ -58,6 +58,7 @@ SOURCES += \
 	chunked_deque_benchmarks.cpp \
 	callback_caller_tests.cpp \
 	flat_map_tests.cpp \
+	flat_map_benchmarks.cpp \
 	iterator_helpers_tests.cpp \
 	memory_cast_tests.cpp \
 	multiindex_tests.cpp \

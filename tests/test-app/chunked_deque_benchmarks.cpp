@@ -5,6 +5,7 @@ DISABLE_COMPILER_WARNINGS
 RESTORE_COMPILER_WARNINGS
 
 #include "container/chunked_deque.hpp"
+#include "settle_heap.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -32,7 +33,7 @@ RESTORE_COMPILER_WARNINGS
 //
 // Random positions are drawn outside every measured region: these cases measure the container, not the RNG.
 //
-// Run as `tests "[!benchmark]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`: about 80 seconds.
+// Run as `tests -# "[#chunked_deque_benchmarks]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`: about 80 seconds.
 // The warmup time defaults to 1 ms, see main.cpp.
 //
 // Measurements and open leads: container/performance.md.
@@ -175,28 +176,7 @@ template <typename Container>
 		+ ", " + std::to_string(elementCount);
 }
 
-// For about the first 1500 fills of a process, the Windows heap returns the freed memory to the system and every fill faults it
-// back in: growth reads up to 3x slower. The large fills settle it for the 1'000'000-element cases.
-// chunked_deque<payload64>, 1'000'000 still varies 2x between passes.
-void settleHeap()
-{
-#ifdef _WIN32
-	[[maybe_unused]] static const bool settled = [] {
-		const auto fillRepeatedly = [](int times, size_t elementCount) {
-			for (int i = 0; i < times; ++i)
-			{
-				chunked_deque<payload64> container;
-				fill(container, elementCount);
-			}
-		};
-
-		fillRepeatedly(3'000, 10'000);
-		fillRepeatedly(60, 1'000'000);
-		return true;
-	}();
-#endif
-}
-
+// chunked_deque<payload64>, 1'000'000 still varies 2x between passes, also with the heap settled.
 // Destruction is inside the measured region: every container pays it, and for the types that allocate per
 // element it is the other half of what this case exists to show.
 template <typename Container>
