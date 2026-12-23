@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../parameter_pack/parameter_pack_helpers.hpp"
+#include "../utility/constexpr_algorithms.hpp"
 
 #include <array>
 #include <tuple>

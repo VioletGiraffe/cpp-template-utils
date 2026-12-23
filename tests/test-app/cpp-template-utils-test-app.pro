@@ -62,10 +62,8 @@ SOURCES += \
 	iterator_helpers_tests.cpp \
 	memory_cast_tests.cpp \
 	multiindex_tests.cpp \
-	odd_sized_integer_tests.cpp \
 	regex_helpers_tests.cpp \
 	set_operations_tests.cpp \
-	static_data_buffer_tests.cpp \
 	constexpr_algos_tests.cpp \
 	extra_type_traits_tests.cpp \
 	parameter_pack_tests.cpp \

@@ -8,9 +8,8 @@
 | `index_for_type<T, Args...>()` | Optional compile-time index of the first `T`; `index_for_type_v` is the strict form that fails compilation when absent. |
 | `has_type_v<T, Args...>`, `type_count<T, Args...>()` | Tests for a type and counts its occurrences. |
 | `first_type<Args...>` | First type in a pack. |
-| `value_by_index<I>(args...)` | Value at index `I`, selected during constant evaluation. |
-| `for_value(f, args...)` | Calls `f(value)` for every value in order. |
-| `for_type<Args...>(f)` | Calls `f.template operator()<T>()` once for every type. |
+| `for_value(f, args...)` | Calls `f(value)` for every value in order. Terminates the program if `f` throws. |
+| `for_type<Args...>(f)` | Calls `f.template operator()<T>()` once for every type, in order; compile time only. |
 | `type_pack<Args...>` | Exposes pack size and indexed types, finds type indices, appends types, constructs another variadic template, or converts the pack to `std::tuple`. |
 
 ```cpp

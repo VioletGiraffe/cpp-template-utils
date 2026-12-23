@@ -21,10 +21,8 @@ add_executable(${TARGET_NAME}
 	test-app/iterator_helpers_tests.cpp
 	test-app/memory_cast_tests.cpp
 	test-app/multiindex_tests.cpp
-	test-app/odd_sized_integer_tests.cpp
 	test-app/regex_helpers_tests.cpp
 	test-app/set_operations_tests.cpp
-	test-app/static_data_buffer_tests.cpp
 	test-app/constexpr_algos_tests.cpp
 	test-app/extra_type_traits_tests.cpp
 	test-app/parameter_pack_tests.cpp

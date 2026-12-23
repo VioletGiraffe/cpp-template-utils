@@ -1,10 +1,11 @@
 #pragma once
 
-#include "../utility/constexpr_algorithms.hpp"
 #include "../utility/optional_consteval.hpp"
 
+#include <cstddef>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 namespace pack {
 
@@ -14,19 +15,14 @@ namespace pack {
 	template <typename T, typename... Args>
 	[[nodiscard]] consteval optional_consteval<size_t> index_for_type() noexcept
 	{
-		optional_consteval<size_t> index;
-		// The explicit -> void keeps consteval_for's return-type probe (decltype on the body) from
-		// instantiating this body during deduction, dodging an Apple Clang bug that rejects the consteval
-		// calls on captured 'index' as non-constant. Not needed by GCC/MSVC; the real invocation is fine everywhere.
-		consteval_for<0, sizeof...(Args)>([&index]<size_t I>() consteval -> void {
-			if (!index) // The index of the first occurrence is stored
-			{
-				if constexpr (std::is_same_v<T, type_by_index<I, Args... >>)
-					index = I;
-			}
-		});
+		constexpr bool matches[] { std::is_same_v<T, Args>..., false }; // The extra item: an array can't be empty
+		for (size_t i = 0; i < sizeof...(Args); ++i)
+		{
+			if (matches[i])
+				return i;
+		}
 
-		return index;
+		return {};
 	}
 
 	namespace detail {
@@ -48,38 +44,20 @@ namespace pack {
 	template <typename T, typename... Args>
 	[[nodiscard]] consteval size_t type_count() noexcept
 	{
-		size_t count = 0;
-		static_for<0, sizeof...(Args)>([&count]<size_t I>() {
-			if constexpr (std::is_same_v<T, type_by_index<I, Args...>>)
-				++count;
-			});
-
-		return count;
+		return (size_t{ 0 } + ... + size_t{ std::is_same_v<T, Args> });
 	}
 
 	template <typename... Args>
 	using first_type = type_by_index<0, Args...>;
 
-	template <size_t index, typename... Args>
-	[[nodiscard]] consteval auto value_by_index(Args&&... args) noexcept {
-		return std::get<index>(std::forward_as_tuple(std::forward<Args>(args)...));
-	}
-
-	template <typename Functor>
-	constexpr void for_value(Functor&&) noexcept {
-	}
-
-	template <typename Functor, class Arg, class... Args>
-	constexpr void for_value(Functor&& f, Arg&& a, Args&&... args) noexcept {
-		f(std::forward<Arg>(a));
-		for_value(std::forward<Functor>(f), std::forward<Args>(args)...);
+	template <typename Functor, typename... Args>
+	constexpr void for_value([[maybe_unused]] Functor&& f, Args&&... args) noexcept {
+		(static_cast<void>(f(std::forward<Args>(args))), ...);
 	}
 
 	template <typename... Args, typename Functor>
-	consteval void for_type(Functor&& f) noexcept {
-		static_for<0, sizeof...(Args)>([&f]<auto i>() {
-			f. template operator()<type_by_index<i, Args...>>();
-		});
+	consteval void for_type([[maybe_unused]] Functor&& f) noexcept {
+		(static_cast<void>(f.template operator()<Args>()), ...);
 	}
 } // namespace pack
 

@@ -27,13 +27,12 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | `container/set_operations.hpp` | Longest common prefix, stable/configurable deduplication, unordered set difference, three-way diff, and order-insensitive equality across compatible containers. |
 | `container/std_container_helpers.hpp` | Begin/end pair macros, transparent `std::set` alias, and helpers that select `push_back` versus `insert` and member `find` versus `std::find`. |
 | `container/tracking_allocator.hpp` | Standard allocator wrapper that reports bytes currently allocated through that allocator instance. |
-| `container/vector2d.hpp` | Rectangular `vector<vector<T>>` convenience type with two-dimensional resize, row fill, width, and height. |
 
 ### Compile-time and type utilities
 
 | Header | Facility |
 |---|---|
-| `parameter_pack/parameter_pack_helpers.hpp` | Pack type/value lookup, occurrence tests/counts, value/type iteration, and a `type_pack` supporting indexing, append, tuple conversion, and template construction. |
+| `parameter_pack/parameter_pack_helpers.hpp` | Pack type lookup, occurrence tests/counts, value/type iteration, and a `type_pack` supporting indexing, append, tuple conversion, and template construction. |
 | `tuple/tuple_helpers.hpp` | cv/ref-tolerant tuple size, type index lookup, compile-time size, and value-preserving `for_each`. |
 | `utility/constexpr_algorithms.hpp` | `consteval` and fold-based compile-time loops plus bounded dispatch from a runtime value to a non-type template argument. |
 | `utility/extra_type_traits.hpp` | Traits for trivial byte serialization, cv/ref removal, template specialization detection, member-pointer value type, equality comparability, and sortable containers. |
@@ -67,9 +66,7 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | `utility/integer_literals.hpp` | `_u64`, `_i64`, `_u16`, `_i16`, and `_z` fixed-type integer literals. |
 | `utility/memory_cast.hpp` | Checked reinterpretation between trivially serializable representations, constant-evaluable for a value source, and whole-object zeroing. |
 | `utility/named_type_wrapper.hpp` | Lightweight strong-ish named wrapper for trivial values, with macros declaring named types tagged by their own name. |
-| `utility/odd_sized_integer.hpp` | Comparable unsigned integer stored in any byte width from 1 through 8. |
 | `utility/on_scope_exit.hpp` | `EXEC_ON_SCOPE_EXIT`, which calls any callable at the end of the enclosing scope. |
-| `utility/static_data_buffer.hpp` | Fixed-capacity byte buffer with logical size, cursor, seek, bounded read/write, direct data access, and range iteration. |
 
 ### Catch2 support
 
