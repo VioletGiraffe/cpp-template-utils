@@ -113,6 +113,10 @@ namespace FlatContainerInternal {
 	template <typename InputIterator>
 	using iterator_mapped_type = decltype(std::declval<typename std::iterator_traits<InputIterator>::value_type>().second);
 
+	// Tests what the conversion to a pair constructs: a copy constructor may accept a mutable value only
+	template <typename Key, typename Mapped, typename MappedReference>
+	concept CopyableEntry = std::is_copy_constructible_v<Key> && std::is_constructible_v<Mapped, const MappedReference&>;
+
 	template <typename Key, typename Mapped, typename MappedReference>
 	struct flat_map_reference
 	{
@@ -120,10 +124,16 @@ namespace FlatContainerInternal {
 		MappedReference second;
 
 		[[nodiscard]] const Key& key() const noexcept { return first; }
-		[[nodiscard]] decltype(auto) value() noexcept { return (second); }
-		[[nodiscard]] decltype(auto) value() const noexcept { return (second); }
+		// By value for std::vector<bool>, whose reference is an object: a reference to second would dangle with the entry
+		[[nodiscard]] std::remove_const_t<MappedReference> value() const noexcept { return second; }
 
-		operator std::pair<Key, Mapped>() const { return { first, second }; }
+		operator std::pair<Key, Mapped>() const requires CopyableEntry<Key, Mapped, MappedReference> { return { first, second }; }
+		operator std::pair<const Key, Mapped>() const requires CopyableEntry<Key, Mapped, MappedReference> { return { first, second }; }
+
+		// From a mutable entry to a read-only one
+		template <typename OtherMappedReference>
+			requires (!std::same_as<OtherMappedReference, MappedReference> && std::convertible_to<MappedReference, OtherMappedReference>)
+		operator flat_map_reference<Key, Mapped, OtherMappedReference>() const noexcept { return { first, second }; }
 
 		template <typename OtherMappedReference>
 		[[nodiscard]] friend bool operator==(const flat_map_reference& left, const flat_map_reference<Key, Mapped, OtherMappedReference>& right)
@@ -166,6 +176,8 @@ inline constexpr sorted_unique_t sorted_unique{};
 template <typename Key, typename Mapped, typename Compare = std::less<>>
 class flat_map
 {
+	static_assert(!std::is_same_v<Key, bool>, "flat_map: bool keys are not supported, std::vector<bool> stores no bool that a key reference could refer to");
+
 public:
 	using key_type = Key;
 	using mapped_type = Mapped;
@@ -189,7 +201,8 @@ private:
 		using iterator_concept = std::random_access_iterator_tag;
 		using value_type = typename flat_map::value_type;
 		using difference_type = typename flat_map::difference_type;
-		using reference = FlatContainerInternal::flat_map_reference<Key, Mapped, mapped_reference>;
+		// The const matters for std::vector<bool>, whose const_reference can be a plain bool: a write to it would be lost
+		using reference = FlatContainerInternal::flat_map_reference<Key, Mapped, std::conditional_t<IsConst, const mapped_reference, mapped_reference>>;
 		using pointer = FlatContainerInternal::flat_map_arrow_proxy<reference>;
 
 		basic_iterator() noexcept = default;
@@ -1137,6 +1150,8 @@ flat_map(std::initializer_list<std::pair<Key, Mapped>>, Compare = Compare()) -> 
 template <typename Key, typename Compare = std::less<>>
 class flat_set
 {
+	static_assert(!std::is_same_v<Key, bool>, "flat_set: bool keys are not supported, std::vector<bool> stores no bool that a key reference could refer to");
+
 public:
 	using key_type = Key;
 	using value_type = Key;

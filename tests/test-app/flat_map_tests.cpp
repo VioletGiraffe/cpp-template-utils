@@ -304,6 +304,9 @@ namespace {
 		}
 	}
 
+	template <typename Map>
+	concept writable_entry = requires(Map map) { map.begin()->second = true; };
+
 	// Parameterized on the container so the call stays dependent: MSVC diagnoses a ref-qualifier mismatch on a
 	// concrete type eagerly, instead of letting the requires-expression report false
 	template <typename Container>
@@ -700,6 +703,84 @@ TEST_CASE("flat_map supports vector bool mapped references", "[flat-map]")
 
 	CHECK(map.at(1));
 	CHECK(map.at(2));
+}
+
+TEST_CASE("flat_map entries with bool values", "[flat-map]")
+{
+	using map_type = flat_map<int, bool>;
+	map_type map{ { 1, false }, { 2, true } };
+	const map_type& const_map = map;
+
+	SECTION("value() outlives the entry it came from")
+	{
+		static_assert(!std::is_reference_v<decltype(map.begin()->value())> && !std::is_reference_v<decltype(const_map.begin()->value())>);
+		static_assert(std::same_as<decltype(flat_map<int, int>{}.begin()->value()), int&>);
+		static_assert(std::same_as<decltype(flat_map<int, int>{}.cbegin()->value()), const int&>);
+
+		auto&& value = map.begin()->value();
+		value = true;
+		CHECK(map.at(1));
+		map.begin()->value() = false;
+		CHECK_FALSE(map.at(1));
+	}
+
+	SECTION("an entry of a const map can't be written to")
+	{
+		static_assert(writable_entry<map_type&> && !writable_entry<const map_type&>);
+		static_assert(writable_entry<flat_map<int, int>&> && !writable_entry<const flat_map<int, int>&>);
+
+		map.begin()->second = true;
+		for (auto entry : map)
+			entry.second = !entry.second;
+		CHECK((map.values() == std::vector<bool>{ false, false }));
+		CHECK_FALSE(const_map.begin()->second);
+	}
+}
+
+TEMPLATE_TEST_CASE("flat_map entries convert to read-only entries and to pairs", "[flat-map]", int, bool, std::string)
+{
+	using map_type = flat_map<int, TestType>;
+	map_type map;
+	map.try_emplace(1);
+	map.try_emplace(2);
+
+	static_assert(std::is_convertible_v<typename map_type::reference, typename map_type::const_reference>);
+	static_assert(!std::is_convertible_v<typename map_type::const_reference, typename map_type::reference>);
+
+	const typename map_type::const_reference entry = *map.begin();
+	CHECK(entry == *map.cbegin());
+	CHECK(entry.first == 1);
+
+	const std::map<int, TestType> std_map(map.begin(), map.end());
+	CHECK(std_map == std::map<int, TestType>{ { 1, TestType{} }, { 2, TestType{} } });
+	CHECK(std::map<int, TestType>(map.cbegin(), map.cend()) == std_map);
+	const std::vector<std::pair<int, TestType>> pairs(map.begin(), map.end());
+	CHECK(pairs.size() == 2);
+
+	std::map<int, TestType> filled;
+	filled.insert(*map.begin());
+	filled.insert(map.cbegin(), map.cend());
+	CHECK(filled == std_map);
+}
+
+TEST_CASE("flat_map entries with move-only values don't claim to convert to a pair", "[flat-map]")
+{
+	using map_type = flat_map<int, std::unique_ptr<int>>;
+	static_assert(!std::is_convertible_v<map_type::reference, map_type::value_type>);
+	static_assert(std::is_convertible_v<map_type::reference, map_type::const_reference>);
+	static_assert(std::is_convertible_v<flat_map<int, int>::reference, flat_map<int, int>::value_type>);
+
+	// Its copy constructor takes a mutable source, so only an entry of a mutable map converts
+	struct mutable_copy
+	{
+		mutable_copy() = default;
+		mutable_copy(mutable_copy&) {}
+		mutable_copy(mutable_copy&&) = default;
+		mutable_copy& operator=(mutable_copy&&) = default;
+	};
+	using mutable_copy_map = flat_map<int, mutable_copy>;
+	static_assert(std::is_convertible_v<mutable_copy_map::reference, mutable_copy_map::value_type>);
+	static_assert(!std::is_convertible_v<mutable_copy_map::const_reference, mutable_copy_map::value_type>);
 }
 
 TEST_CASE("flat_map supports move-only non-default-constructible mapped values", "[flat-map]")

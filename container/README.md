@@ -20,7 +20,7 @@ Algorithms, adapters, and containers for STL-compatible code.
 
 ## Flat associative containers
 
-`flat_map` stores keys and mapped values in separate vectors and exposes pair-like proxy iterators with `first`/`second` and `key()`/`value()` access. Map dereference returns its proxy by value: `auto entry` and `const auto& entry` work in range loops, but `auto& entry` does not. Keys remain immutable, so read-only standard algorithms and construction of ordinary pair containers work while algorithms that reorder entries are intentionally ill-formed. `erase_if(container, predicate)` compacts in one pass; it is a container operation because that same immutability rules out the remove/erase idiom.
+`flat_map` stores keys and mapped values in separate vectors and exposes pair-like proxy iterators with `first`/`second` and `key()`/`value()` access. Map dereference returns its proxy by value: `auto entry` and `const auto& entry` work in range loops, but `auto& entry` does not. A `reference` converts to a `const_reference`, and an entry to a `std::pair` when its key and value can be copied. Keys remain immutable, so read-only standard algorithms and construction of ordinary pair containers, `std::map` included, work while algorithms that reorder entries are intentionally ill-formed. `erase_if(container, predicate)` compacts in one pass; it is a container operation because that same immutability rules out the remove/erase idiom.
 
 `keys()` returns the backing key vector as a const reference, and `flat_map::values()` the mapped vector, indexed in lockstep with it and with iteration. Both are const: a write through a mutable handle would break the sort order, or desynchronize the map's two vectors.
 
@@ -38,6 +38,8 @@ An operation that throws leaves the container unchanged, or empty if existing en
 - **`insert_or_assign()` on an existing key:** if assigning the mapped value throws, that value is left as its own assignment operator leaves it.
 
 A moved-from container is empty and has no open batch. Its comparator has been moved too: if that leaves the comparator unusable, as with `std::function`, assign a new container before using it again.
+
+`bool` keys are rejected at compile time, because `std::vector<bool>` has no `bool` objects to refer to. `bool` values work through the same proxy references as in `std::vector<bool>`: `auto value = entry.value()` can write to the map, `auto& value` does not compile.
 
 Two keys are the same when the comparator orders neither before the other; a key's own `operator==` is never used to find or deduplicate. As in `std::map`, NaN is not a valid key or argument: it ties with every number, so erasing it would erase them all.
 
