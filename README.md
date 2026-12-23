@@ -68,7 +68,7 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | `utility/memory_cast.hpp` | Checked reinterpretation between trivially serializable representations, constant-evaluable for a value source, and whole-object zeroing. |
 | `utility/named_type_wrapper.hpp` | Lightweight strong-ish named wrapper for trivial values, with macros declaring named types tagged by their own name. |
 | `utility/odd_sized_integer.hpp` | Comparable unsigned integer stored in any byte width from 1 through 8. |
-| `utility/on_scope_exit.hpp` | `EXEC_ON_SCOPE_EXIT`, an RAII scope-exit callback with an automatically unique local name. |
+| `utility/on_scope_exit.hpp` | `EXEC_ON_SCOPE_EXIT`, which calls any callable at the end of the enclosing scope. |
 | `utility/static_data_buffer.hpp` | Fixed-capacity byte buffer with logical size, cursor, seek, bounded read/write, direct data access, and range iteration. |
 
 ### Catch2 support
