@@ -146,23 +146,24 @@ The key and the value have the same type. "One of many" looks up in a random one
 
 | Case | Type | `std::map`: 1-16 | 32-256 | 1000, 10'000 | `std::unordered_map`: 1-16 | 32-256 | 1000, 10'000 |
 |---|---|---|---|---|---|---|---|
-| Find a present key | `int` | 0.54-0.97 | 0.80-0.93 | 1.0-1.4 | 0.13-1.3 | 0.09-0.17 | 0.08-0.09 |
-| | string | 0.80-0.99 | 0.95-1.02 | 1.0-1.2 | 0.68-2.0 | 0.43-0.71 | 0.33-0.40 |
-| Find in one of many, 1-64 entries | `int` | 1.4-2.2 | 2.3 | | 0.73-2.1 | 0.59 | |
-| | string | 1.2-1.7 | 1.6 | | 0.71-1.5 | 0.68 | |
-| Iteration | `int` | 1.4-6.7 | 6.0-7.9 | 6.5-14 | 0.83-1.8 | 2.3-3.0 | 2.7-7.0 |
-| | string | 1.2-2.7 | 2.1-4.4 | 4.3-5.3 | 0.85-1.3 | 1.1-2.9 | 2.7-3.3 |
-| Copy construction | `int` | 1.2-8.9 | 16-110 | 220-280 | 1.7-18 | 17-91 | 200-270 |
-| | string | 1.0-1.5 | 1.6-2.0 | 1.6 | 1.4-1.9 | 1.9-2.4 | 2.0 |
-| Fill from a range | `int` | 0.63-2.8 | 3.2-4.4 | 2.7-5.9 | 0.87-6.4 | 3.9-5.0 | 1.0-3.4 |
-| | string | 0.69-1.2 | 1.0-1.3 | 1.3 | 0.99-1.4 | 1.1-1.2 | 0.82-0.92 |
-| Fill by single insertions | `int` | 0.61-1.0 | 1.3-2.0 | 0.50-1.3 | 0.69-2.6 | 1.9-2.2 | 0.20-0.78 |
-| | string | 0.76-0.94 | 0.67-0.88 | 0.06-0.34 | 0.92-1.4 | 0.60-1.1 | 0.04-0.25 |
-| Erase an entry and insert it again | `int` | 2.2-4.5 | 2.1-2.8 | 0.24-1.4 | 1.3-4.7 | 0.86-1.2 | 0.06-0.44 |
-| | string | 1.2-1.3 | 0.52-1.1 | 0.03-0.19 | 0.93-1.9 | 0.28-0.75 | 0.01-0.09 |
+| Find a present key | `int` | 0.54-0.94 | 0.82-0.89 | 0.97-1.4 | 0.12-1.3 | 0.09-0.15 | 0.08-0.09 |
+| | string | 0.81-1.0 | 0.96-1.06 | 1.04-1.08 | 0.69-1.9 | 0.44-0.69 | 0.30-0.42 |
+| Find in one of many, 1-64 entries | `int` | 1.3-2.2 | 2.2 | | 0.71-2.0 | 0.56 | |
+| | string | 1.2-1.7 | 1.6 | | 0.72-1.5 | 0.67 | |
+| Iteration | `int` | 1.4-6.4 | 4.3-6.4 | 6.3-13 | 0.84-1.8 | 1.9-3.0 | 2.6-7.0 |
+| | string | 1.2-2.6 | 2.5-4.4 | 4.2-5.2 | 0.82-1.3 | 1.3-2.8 | 2.6-3.2 |
+| Copy construction | `int` | 0.98-8.6 | 17-110 | 260-350 | 1.4-25 | 17-92 | 220-290 |
+| | string | 1.03-2.3 | 1.6-1.9 | 1.6-1.7 | 1.4-2.1 | 2.0-2.3 | 2.0 |
+| Fill from a range | `int` | 0.60-2.4 | 2.7-3.7 | 2.6-5.2 | 0.85-2.3 | 2.8-4.5 | 0.99-2.8 |
+| | string | 0.70-1.1 | 1.2-1.3 | 1.2-1.3 | 1.01-1.3 | 1.05-1.2 | 0.83-0.88 |
+| Fill by single insertions | `int` | 0.59-0.94 | 1.1-2.0 | 0.50-1.3 | 0.70-1.4 | 1.9-2.1 | 0.21-0.78 |
+| | string | 0.77-0.98 | 0.68-1.07 | 0.06-0.33 | 0.95-1.4 | 0.59-0.97 | 0.04-0.24 |
+| Erase an entry and insert it again | `int` | 2.5-4.4 | 2.0-2.6 | 0.26-1.2 | 1.3-4.9 | 0.66-1.2 | 0.06-0.39 |
+| | string | 1.2-1.3 | 0.55-1.09 | 0.03-0.19 | 0.90-1.9 | 0.27-0.72 | 0.01-0.10 |
 
-- `erase_if` is 6.2-40x faster than on `std::map` for `int`, 1.5-2.0x for strings.
-- `flat_set` against `std::set`: the same picture. Filling is relatively faster (1.4-9.8x from a range), erasing and inserting too (up to 5.7x for `int`).
+- `erase_if` is 6.4-40x faster than on `std::map` for `int`, 1.4-1.9x for strings.
+- `flat_set` against `std::set`: the same picture. Filling is relatively faster (1.2-8.3x from a range), erasing and inserting too (up to 9.7x for `int`).
+- Iterating a `flat_map` of 32 or 64 `int` entries takes about 0.3 ns per entry in some builds and 0.45 in others, although the compiled loop is the same. The table has the slower figure.
 - A vector of pairs in no order, searched from the front, finds a present key faster up to about 128 `int` or 16 string entries.
 - Suits:
   - data that is mostly iterated or copied, at any size

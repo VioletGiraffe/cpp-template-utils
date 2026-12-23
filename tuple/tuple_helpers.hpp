@@ -3,32 +3,11 @@
 #include "../parameter_pack/parameter_pack_helpers.hpp"
 #include "../utility/constexpr_algorithms.hpp"
 
-#include <array>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 namespace tuple {
-	namespace detail {
-		template <class Tuple, class F, size_t I>
-		constexpr void invoke(Tuple&& tuple, F f) noexcept
-		{
-			f(std::get<I>(tuple));
-		}
-
-		template <class Tuple, class F, size_t... I>
-		[[nodiscard]] constexpr auto make_functor(std::index_sequence<I...>) noexcept
-		{
-			return std::array<void (*)(Tuple &, F), sizeof...(I)>{invoke<Tuple, F, I>...};
-		}
-
-		template <class Tuple, class F, size_t... I>
-		[[nodiscard]] constexpr auto make_functor_const(std::index_sequence<I...>) noexcept
-		{
-			return std::array<void (*)(const Tuple &, F), sizeof...(I)>{invoke<const Tuple, F, I>...};
-		}
-	} // namespace detail
-
 	template <class Tuple>
 	inline constexpr size_t tuple_size_v_omnivorous = std::tuple_size_v<std::remove_reference_t<Tuple>>;
 
