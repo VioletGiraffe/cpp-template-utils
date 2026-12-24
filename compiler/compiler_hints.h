@@ -22,3 +22,14 @@
 #else
 #define NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
+
+// UNPREDICTABLE(condition): the condition is as often true as false, in no pattern, so selecting on it should compile to a conditional move, not a jump
+// MSVC has no such hint and decides by its own rules
+// The cast to bool: both built-ins take a long, which would cut off a wider integer or a fraction
+#if defined __clang__
+#define UNPREDICTABLE(condition) __builtin_unpredictable(static_cast<bool>(condition))
+#elif defined __GNUC__
+#define UNPREDICTABLE(condition) __builtin_expect_with_probability(static_cast<bool>(condition), 1, 0.5)
+#else
+#define UNPREDICTABLE(condition) (condition)
+#endif

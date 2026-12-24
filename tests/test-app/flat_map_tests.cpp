@@ -928,7 +928,7 @@ TEST_CASE("flat containers match standard ordered containers through mixed opera
 		CHECK(std::equal(set.begin(), set.end(), expected_set.begin(), expected_set.end()));
 	};
 
-	for (const auto [key, value] : std::vector<std::pair<int, int>>{ { 5, 50 }, { 1, 10 }, { 3, 30 }, { 5, 500 } }) {
+	for (const auto& [key, value] : std::vector<std::pair<int, int>>{ { 5, 50 }, { 1, 10 }, { 3, 30 }, { 5, 500 } }) {
 		map.try_emplace(key, value);
 		expected_map.try_emplace(key, value);
 		set.insert(key);
@@ -3731,4 +3731,246 @@ TEST_CASE("merging a few keys into a large flat container leaves the entries in 
 	CHECK(map.values()[990].value == 990);
 	CHECK(map.values()[991].value == -1);
 	CHECK(map.values()[994].value == -2);
+}
+
+namespace {
+
+	// As a query, equivalent to every string that starts with the prefix: one query can match several adjacent keys
+	struct string_prefix
+	{
+		std::string_view prefix;
+
+		[[nodiscard]] friend std::strong_ordering operator<=>(const std::string& text, const string_prefix& query)
+		{
+			return std::string_view{ text }.substr(0, query.prefix.size()) <=> query.prefix;
+		}
+	};
+
+	[[nodiscard]] std::string padded_key(size_t rank)
+	{
+		std::string digits = std::to_string(rank);
+		return "key-" + std::string(6 - digits.size(), '0') + digits;
+	}
+
+	// The keys of odd rank are present. The checks compare with a count over all keys, which shares no code with the searches
+	// make_key must give a different key for every rank; to_query turns a key into the lookup argument
+	template <typename Set, typename MakeKey, typename ToQuery>
+	void check_searches_at_every_size(const MakeKey& make_key, const ToQuery& to_query)
+	{
+		for (const size_t size : { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 1000 }) {
+			std::vector<typename Set::key_type> present;
+			for (size_t index = 0; index < size; ++index)
+				present.push_back(make_key(2 * index + 1));
+
+			const Set set(present.begin(), present.end());
+			REQUIRE(set.size() == size);
+
+			for (size_t rank = 0; rank <= 2 * size + 1; ++rank) {
+				const typename Set::key_type key = make_key(rank);
+				const auto keys_before = std::count_if(set.begin(), set.end(), [&](const auto& stored) { return set.key_comp()(stored, key); });
+				const bool is_present = rank % 2 == 1 && rank < 2 * size;
+				const auto& query = to_query(key);
+
+				const bool bound_matches = set.lower_bound(query) - set.begin() == keys_before;
+				const bool found_matches = is_present ? set.find(query) - set.begin() == keys_before : set.find(query) == set.end();
+				// Not one CHECK per lookup: that is about 9'000 assertions for every key type
+				if (!bound_matches || !found_matches || set.contains(query) != is_present) {
+					CAPTURE(size, rank);
+					CHECK(bound_matches);
+					CHECK(found_matches);
+					CHECK(set.contains(query) == is_present);
+				}
+			}
+		}
+	}
+
+	template <typename Set, typename MakeKey>
+	void check_searches_at_every_size(const MakeKey& make_key)
+	{
+		check_searches_at_every_size<Set>(make_key, [](const typename Set::key_type& key) -> const typename Set::key_type& { return key; });
+	}
+
+} // namespace
+
+TEST_CASE("flat containers pick the search by the comparator and by the types of the key and the argument", "[flat-map][flat-set]")
+{
+	using namespace FlatContainerInternal;
+	struct custom_less
+	{
+		bool operator()(int left, int right) const { return left < right; }
+	};
+	enum class color { red, green };
+	struct id
+	{
+		int value;
+		auto operator<=>(const id&) const = default;
+	};
+
+	static_assert(ComparesInRegisters<int, std::less<>, int>);
+	static_assert(ComparesInRegisters<unsigned, std::less<>, int>);
+	static_assert(ComparesInRegisters<double, std::greater<>, float>);
+	static_assert(ComparesInRegisters<color, std::less<color>, color>);
+	static_assert(ComparesInRegisters<const int*, std::ranges::less, const int*>);
+	static_assert(!ComparesInRegisters<int, custom_less, int>);
+	static_assert(!ComparesInRegisters<std::string, std::less<>, std::string>);
+
+	static_assert(ThreeWaySearchable<std::string, std::less<>, std::string>);
+	static_assert(ThreeWaySearchable<std::string, std::less<>, std::string_view>);
+	static_assert(ThreeWaySearchable<std::string, std::less<>, char[4]>);
+	static_assert(ThreeWaySearchable<std::string, std::greater<std::string>, std::string>);
+	static_assert(ThreeWaySearchable<std::string, std::less<>, string_prefix>);
+	static_assert(ThreeWaySearchable<std::pair<std::string, int>, std::less<>, std::pair<std::string, int>>);
+	static_assert(!ThreeWaySearchable<std::string, std::less<>, int>);
+	static_assert(!ThreeWaySearchable<int, std::less<>, int>);
+	static_assert(!ThreeWaySearchable<const char*, std::less<>, char[4]>);
+	// Trivially copyable keys, whether their comparison reads memory or not
+	static_assert(!ThreeWaySearchable<std::string_view, std::less<>, std::string_view>);
+	static_assert(!ThreeWaySearchable<id, std::less<>, id>);
+	static_assert(!ThreeWaySearchable<std::pair<double, int>, std::less<>, std::pair<double, int>>);
+	static_assert(!ThreeWaySearchable<std::string, first_member_less, std::string>);
+}
+
+TEST_CASE("flat containers search by the comparator when <=> returns a type of its own", "[flat-map][flat-set]")
+{
+	// Converts to a standard ordering, but can't be compared with 0 as one
+	struct custom_ordering
+	{
+		int difference;
+		operator std::weak_ordering() const { return difference <=> 0; }
+	};
+	// The string makes the key not trivially copyable: any other key is searched by the comparator already
+	struct key
+	{
+		int value;
+		std::string text;
+		custom_ordering operator<=>(const key& other) const { return { value - other.value }; }
+		bool operator<(const key& other) const { return value < other.value; }
+	};
+	static_assert(!std::is_trivially_copyable_v<key>);
+	static_assert(!FlatContainerInternal::ThreeWaySearchable<key, std::less<>, key>);
+
+	flat_set<key> set{ key{ 3, {} }, key{ 1, {} } };
+	CHECK(set.contains(key{ 1, {} }));
+	CHECK_FALSE(set.contains(key{ 2, {} }));
+	CHECK(set.insert(key{ 2, {} }).second);
+	CHECK(set.find(key{ 3, {} }) == set.begin() + 2);
+}
+
+TEST_CASE("flat container searches find every key and every place at every size", "[flat-map][flat-set]")
+{
+	SECTION("integers")
+	{
+		check_searches_at_every_size<flat_set<int>>([](size_t rank) { return static_cast<int>(rank) * 3 - 700; });
+		check_searches_at_every_size<flat_set<int, std::greater<>>>([](size_t rank) { return static_cast<int>(rank) * 3 - 700; });
+		check_searches_at_every_size<flat_set<uint64_t, std::less<uint64_t>>>([](size_t rank) { return uint64_t{ rank } << 40; });
+		// A signed argument for unsigned keys, and the reverse
+		check_searches_at_every_size<flat_set<unsigned>>([](size_t rank) { return static_cast<unsigned>(rank); }, [](unsigned key) { return static_cast<int>(key); });
+		check_searches_at_every_size<flat_set<int>>([](size_t rank) { return static_cast<int>(rank); }, [](int key) { return static_cast<size_t>(key); });
+	}
+
+	SECTION("other scalars")
+	{
+		enum class level : int {};
+		static const std::vector<int> targets(2002);
+
+		check_searches_at_every_size<flat_set<double>>([](size_t rank) { return static_cast<double>(rank) * 0.25 - 100.0; });
+		check_searches_at_every_size<flat_set<level>>([](size_t rank) { return static_cast<level>(rank); });
+		check_searches_at_every_size<flat_set<const int*>>([](size_t rank) { return targets.data() + rank; });
+		check_searches_at_every_size<flat_set<const int*, std::greater<>>>([](size_t rank) { return targets.data() + rank; });
+	}
+
+	SECTION("strings")
+	{
+		check_searches_at_every_size<flat_set<std::string>>(padded_key);
+		check_searches_at_every_size<flat_set<std::string, std::greater<>>>(padded_key);
+		check_searches_at_every_size<flat_set<std::string, std::less<std::string>>>(padded_key);
+		check_searches_at_every_size<flat_set<std::string, std::ranges::greater>>(padded_key);
+	}
+
+	SECTION("strings, with an argument of another type")
+	{
+		check_searches_at_every_size<flat_set<std::string>>(padded_key, [](const std::string& key) { return std::string_view{ key }; });
+		check_searches_at_every_size<flat_set<std::string>>(padded_key, [](const std::string& key) { return key.c_str(); });
+		check_searches_at_every_size<flat_set<std::string, std::greater<>>>(padded_key, [](const std::string& key) { return std::string_view{ key }; });
+	}
+
+	SECTION("keys that <=> orders only partially")
+	{
+		using key = std::pair<double, int>;
+		check_searches_at_every_size<flat_set<key>>([](size_t rank) { return key{ static_cast<double>(rank / 3), static_cast<int>(rank % 3) }; });
+	}
+}
+
+TEST_CASE("flat containers insert single string keys at their places", "[flat-map][flat-set]")
+{
+	// 37 is coprime to 1000, so every rank comes up once, in no order
+	const auto scattered_rank = [](size_t index) { return index * 37 % 1000; };
+
+	flat_map<std::string, size_t> map;
+	flat_set<std::string> set;
+	flat_set<std::string, std::greater<>> descending_set;
+	for (size_t index = 0; index < 1000; ++index) {
+		const size_t rank = scattered_rank(index);
+		const std::string key = padded_key(rank);
+		// Every other key as an argument of another type
+		if (index % 2 == 0) {
+			REQUIRE(map.try_emplace(key, rank).second);
+			REQUIRE(set.insert(key).second);
+		} else {
+			REQUIRE(map.try_emplace(std::string_view{ key }, rank).second);
+			REQUIRE(set.insert(std::string_view{ key }).second);
+		}
+		REQUIRE(descending_set.insert(key).second);
+	}
+
+	CHECK(map.size() == 1000);
+	CHECK(std::is_sorted(map.keys().begin(), map.keys().end()));
+	CHECK(std::is_sorted(set.begin(), set.end()));
+	CHECK(std::is_sorted(descending_set.begin(), descending_set.end(), std::greater<>{}));
+
+	for (size_t rank = 0; rank < 1000; ++rank) {
+		const std::string key = padded_key(rank);
+		const auto [position, inserted] = map.try_emplace(key, size_t{ 0 });
+		const auto [view_position, view_inserted] = map.try_emplace(std::string_view{ key }, size_t{ 0 });
+		if (inserted || view_inserted || position != map.begin() + static_cast<std::ptrdiff_t>(rank) || view_position != position || position->second != rank) {
+			CAPTURE(rank);
+			FAIL_CHECK("an existing key was inserted again, or found at another place");
+		}
+
+		if (set.insert(key).second || set.insert(std::string_view{ key }).second || descending_set.insert(key).second) {
+			CAPTURE(rank);
+			FAIL_CHECK("an existing key was inserted again");
+		}
+	}
+
+	CHECK(map.size() == 1000);
+	CHECK(set.size() == 1000);
+	CHECK(descending_set.size() == 1000);
+}
+
+TEST_CASE("flat containers find the first of several keys that a <=> argument matches", "[flat-map][flat-set]")
+{
+	const flat_set<std::string> set{ "a1", "a2", "b1", "b2", "b3", "b4", "b5", "c1" };
+	CHECK(set.find(string_prefix{ "b" }) == set.begin() + 2);
+	CHECK(set.find(string_prefix{ "a" }) == set.begin());
+	CHECK(set.find(string_prefix{ "c" }) == set.begin() + 7);
+	CHECK(set.find(string_prefix{ "b3" }) == set.begin() + 4);
+	CHECK(set.find(string_prefix{ "d" }) == set.end());
+	CHECK(set.find(string_prefix{ "" }) == set.begin());
+	CHECK(set.contains(string_prefix{ "b" }));
+	CHECK_FALSE(set.contains(string_prefix{ "b6" }));
+	CHECK(set.count(string_prefix{ "b" }) == 5);
+	CHECK(set.lower_bound(string_prefix{ "b" }) == set.begin() + 2);
+	CHECK(set.upper_bound(string_prefix{ "b" }) == set.begin() + 7);
+
+	const flat_set<std::string, std::greater<>> descending_set{ "a1", "a2", "b1", "b2", "b3", "c1" };
+	CHECK(descending_set.find(string_prefix{ "b" }) == descending_set.begin() + 1);
+	CHECK(descending_set.find(string_prefix{ "a" }) == descending_set.begin() + 4);
+	CHECK(descending_set.count(string_prefix{ "b" }) == 3);
+
+	flat_map<std::string, int> map{ { "a1", 1 }, { "b1", 2 }, { "b2", 3 }, { "c1", 4 } };
+	CHECK(map.find(string_prefix{ "b" }) == map.begin() + 1);
+	CHECK(map.at(string_prefix{ "b" }) == 2);
+	CHECK(map.erase(string_prefix{ "b" }) == 2);
+	CHECK((map.keys() == std::vector<std::string>{ "a1", "c1" }));
 }

@@ -31,7 +31,7 @@ RESTORE_COMPILER_WARNINGS
 // Consecutive lookups don't depend on each other, so the CPU overlaps them: the figures are throughput, not the latency of one lookup.
 //
 // Two groups of cases:
-//   "flat: ..."      - what the containers cost at each size, from 1 entry up: where flat_map is the right choice
+//   "flat: ..."      - what the containers cost at each size, from 2 entries up: where flat_map is the right choice
 //   "flat bulk: ..." - operations on many entries at once, and the insertion paths that only some element types take
 //
 // Run as `tests -# "[#flat_map_benchmarks]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`.
@@ -120,7 +120,7 @@ template <typename Container>
 	return std::string{ containerLabel<Container>::name } + ", " + typeLabel<typename Container::key_type>::name + ", " + std::to_string(elementCount);
 }
 
-constexpr size_t elementCounts[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 1'000, 10'000 };
+constexpr size_t elementCounts[] = { 2, 4, 8, 16, 32, 64, 128, 256, 1'000, 10'000 };
 
 // The cases that fill a container per run hold all of them at once: with few entries, that is tens of thousands of containers
 // Every size is in elementCounts too, so that the cases of both groups can be compared
@@ -136,7 +136,7 @@ constexpr size_t replacementCount = 1024;
 
 // The entries of all containers together: 4 MB of int keys and values at the least, several times what an L2 cache holds
 constexpr size_t coldEntryCount = 500'000;
-constexpr size_t coldElementCounts[] = { 1, 4, 16, 64 };
+constexpr size_t coldElementCounts[] = { 4, 16, 64 };
 // Enough for one run to go through several times the L2 cache, so that the next run doesn't find its containers there
 constexpr size_t coldLookupCount = 131'072;
 

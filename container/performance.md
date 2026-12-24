@@ -142,37 +142,61 @@ Containers whose code did not change between two builds read 0.91-1.09x in 90% o
 ### Against the standard maps
 
 A figure is the other container's time over `flat_map`'s: above 1, `flat_map` is faster. A range spans the sizes of its column.
-The key and the value have the same type. "One of many" looks up in a random one of 7'800 to 500'000 small containers, mostly outside the L2 cache; the other lookups use one container that stays in the cache.
+The key and the value have the same type. "One of many" looks up in a random one of 7'800 to 125'000 small containers, mostly outside the L2 cache; the other lookups use one container that stays in the cache.
+Both tables have the fastest sample of two passes: the PC was not idle. Between the passes, 90% of the cases read within 1.10x.
 
-| Case | Type | `std::map`: 1-16 | 32-256 | 1000, 10'000 | `std::unordered_map`: 1-16 | 32-256 | 1000, 10'000 |
+| Case | Type | `std::map`: 2-16 | 32-256 | 1000, 10'000 | `std::unordered_map`: 2-16 | 32-256 | 1000, 10'000 |
 |---|---|---|---|---|---|---|---|
-| Find a present key | `int` | 0.54-0.94 | 0.82-0.89 | 0.97-1.4 | 0.12-1.3 | 0.09-0.15 | 0.08-0.09 |
-| | string | 0.81-1.0 | 0.96-1.06 | 1.04-1.08 | 0.69-1.9 | 0.44-0.69 | 0.30-0.42 |
-| Find in one of many, 1-64 entries | `int` | 1.3-2.2 | 2.2 | | 0.71-2.0 | 0.56 | |
-| | string | 1.2-1.7 | 1.6 | | 0.72-1.5 | 0.67 | |
-| Iteration | `int` | 1.4-6.4 | 4.3-6.4 | 6.3-13 | 0.84-1.8 | 1.9-3.0 | 2.6-7.0 |
-| | string | 1.2-2.6 | 2.5-4.4 | 4.2-5.2 | 0.82-1.3 | 1.3-2.8 | 2.6-3.2 |
-| Copy construction | `int` | 0.98-8.6 | 17-110 | 260-350 | 1.4-25 | 17-92 | 220-290 |
-| | string | 1.03-2.3 | 1.6-1.9 | 1.6-1.7 | 1.4-2.1 | 2.0-2.3 | 2.0 |
-| Fill from a range | `int` | 0.60-2.4 | 2.7-3.7 | 2.6-5.2 | 0.85-2.3 | 2.8-4.5 | 0.99-2.8 |
-| | string | 0.70-1.1 | 1.2-1.3 | 1.2-1.3 | 1.01-1.3 | 1.05-1.2 | 0.83-0.88 |
-| Fill by single insertions | `int` | 0.59-0.94 | 1.1-2.0 | 0.50-1.3 | 0.70-1.4 | 1.9-2.1 | 0.21-0.78 |
-| | string | 0.77-0.98 | 0.68-1.07 | 0.06-0.33 | 0.95-1.4 | 0.59-0.97 | 0.04-0.24 |
-| Erase an entry and insert it again | `int` | 2.5-4.4 | 2.0-2.6 | 0.26-1.2 | 1.3-4.9 | 0.66-1.2 | 0.06-0.39 |
-| | string | 1.2-1.3 | 0.55-1.09 | 0.03-0.19 | 0.90-1.9 | 0.27-0.72 | 0.01-0.10 |
+| Find a present key | `int` | 2.5-4.3 | 4.3-4.8 | 5.1 | 0.57-1.5 | 0.48-1.1 | 0.32-0.60 |
+|  | string | 1.2-1.3 | 1.2 | 1.3-1.4 | 0.90-2.8 | 0.57-0.87 | 0.36-0.51 |
+| Find an absent key | `int` | 0.87-2.5 | 3.0-3.9 | 4.3-6.0 | 0.26-3.5 | 0.46-1.2 | 0.53-0.93 |
+|  | string | 1.1-1.2 | 1.01-1.1 | 1.1 | 0.65-2.7 | 0.49-0.82 | 0.25-0.41 |
+| Find in one of many, 4-64 entries | `int` | 2.7-4.0 | 5.9 |  | 1.3-2.4 | 1.4 |  |
+|  | string | 1.8-2.1 | 1.9 |  | 0.89-1.8 | 0.80 |  |
+| Iteration | `int` | 2.4-7.0 | 6.1-8.1 | 6.7-14 | 0.91-1.8 | 2.2-3.0 | 2.6-6.7 |
+|  | string | 1.6-2.9 | 2.6-4.5 | 4.3-5.0 | 0.98-1.5 | 1.3-3.0 | 2.8-3.2 |
+| Copy construction | `int` | 1.4-8.0 | 16-110 | 280-310 | 1.8-23 | 16-91 | 230-270 |
+|  | string | 1.2-1.6 | 1.6-2.0 | 1.6 | 1.7-1.9 | 2.0-2.4 | 2.0 |
+| Fill from a range | `int` | 0.98-2.8 | 3.4-3.9 | 2.7-5.8 | 1.1-2.6 | 3.4-5.5 | 0.98-3.1 |
+|  | string | 0.84-1.2 | 1.1-1.3 | 1.3 | 1.1-1.4 | 1.1-1.3 | 0.82-0.94 |
+| Fill by single insertions | `int` | 0.61-1.01 | 1.3-1.7 | 0.54-1.6 | 0.70-1.01 | 1.5-2.2 | 0.22-0.93 |
+|  | string | 0.75-0.91 | 0.66-0.92 | 0.06-0.32 | 1.02-1.2 | 0.62-1.00 | 0.04-0.24 |
+| Erase an entry and insert it again | `int` | 2.2-2.6 | 2.0-2.5 | 0.26-1.6 | 1.2-2.0 | 0.77-1.1 | 0.07-0.50 |
+|  | string | 1.3-1.4 | 0.53-1.2 | 0.03-0.19 | 1.04-1.8 | 0.28-0.79 | 0.01-0.10 |
 
-- `erase_if` is 6.4-40x faster than on `std::map` for `int`, 1.4-1.9x for strings.
-- `flat_set` against `std::set`: the same picture. Filling is relatively faster (1.2-8.3x from a range), erasing and inserting too (up to 9.7x for `int`).
-- Iterating a `flat_map` of 32 or 64 `int` entries takes about 0.3 ns per entry in some builds and 0.45 in others, although the compiled loop is the same. The table has the slower figure.
-- A vector of pairs in no order, searched from the front, finds a present key faster up to about 128 `int` or 16 string entries.
+Against a vector of pairs in no order, searched from the front:
+
+| Case | Type | Unsorted vector: 2-16 | 32-256 | 1000 |
+|---|---|---|---|---|
+| Find a present key | `int` | 1.9-2.8 | 3.2-5.5 | 14 |
+|  | string | 0.76-1.2 | 1.8-6.8 | 18 |
+| Find an absent key | `int` | 0.21-1.1 | 2.0-9.8 | 28 |
+|  | string | 0.39-2.1 | 2.7-13 | 32 |
+| Find in one of many, 4-64 entries | `int` | 1.00-1.4 | 2.1 |  |
+|  | string | 0.89-1.3 | 1.8 |  |
+| Iteration | `int` | 0.85-0.94 | 0.97-1.00 | 1.00 |
+|  | string | 0.76-0.89 | 0.77-0.96 | 1.07 |
+| Copy construction | `int` | 0.45-0.46 | 0.48-0.53 | 0.93 |
+|  | string | 0.87-1.03 | 0.99-1.05 | 1.03 |
+| Fill by single insertions | `int` | 0.46-0.49 | 0.48-1.4 | 2.8 |
+|  | string | 0.77-1.02 | 1.1-2.0 | 2.7 |
+| Erase an entry and insert it again | `int` | 0.19-0.60 | 0.64-1.6 | 3.3 |
+|  | string | 0.86-1.1 | 1.3-2.0 | 2.3 |
+
+- `erase_if` is 6.2-40x faster than on `std::map` for `int`, 1.5-2.0x for strings.
+- `flat_set` against `std::set`: the same picture. Filling from a range is relatively faster (2.7-8.9x for `int`, 1.4-1.8x for strings), and so is erasing and inserting for `int` (2.1-3.5x up to 256 entries).
+- Iterating a `flat_map` of 32 or 64 `int` entries takes about 0.3 ns per entry in some builds and 0.45 in others, although the compiled loop is the same. The table has the faster figure.
+- The unsorted vector is faster for an absent `int` key up to 8 entries, for a string key up to 2 to 4, and for insertions and erasures of `int` in small maps.
 - Suits:
   - data that is mostly iterated or copied, at any size
   - many small containers
+  - lookups in small containers: level with `std::unordered_map` up to about 64 `int` entries (0.57-1.5x), faster up to 8 string entries (1.7-2.8x)
+  - lookups wherever the order of the keys is needed: 2.5-5.1x faster than `std::map` for `int`, 1.2-1.4x for strings
   - containers that change one entry at a time, up to about 1000 `int` or 32 string entries
 - Does not suit:
   - large containers that keep changing one entry at a time
   - filling with strings by single insertions: use a range or a batch
-  - lookups alone, from about 16 entries: `std::unordered_map` is faster
+  - lookups alone in larger containers: `std::unordered_map` finds an `int` 1.7-3.1x faster from 128 entries, a string 1.1-2.8x faster from 16
 
 ### Improvements
 
@@ -183,7 +207,7 @@ The key and the value have the same type. "One of many" looks up in a random one
 - **No `try` block for types whose move can't throw** (2026-12)
   - Slow: MSVC doesn't inline a function that has a `try` block, not even with `__forceinline`. Every `erase` made one more call, with its arguments in memory.
   - Fix: `move_entries()`, `insert_key()` and `append_key()` have the block only for the types that need it.
-  - Erasing and inserting in `flat_set<int>`: 1.75x faster at 1 entry, 1.2x at 16, nothing from 64 up. Strings and `flat_map`: no clear change.
+  - Erasing and inserting in `flat_set<int>`: 1.2x faster at 16 entries, nothing from 64 up. Strings and `flat_map`: no clear change.
 - **Shared base class of `flat_map` and `flat_set`** (2026-12): no clear change, after two corrections. Under MSVC, code moved one function deeper can lose its inlining.
   - `erase_if` on strings, every 8th entry: 0.77-0.83x while the move assignment of `std::string` was a call. `FORCE_INLINE_CALLS` in `move_entry()` restored it.
   - `erase_if` on `int`: 0.62-0.84x while the predicate was a lambda passed by reference, whose captures were read from memory for every entry. `erase_entries_if()` takes the predicate itself.
@@ -225,3 +249,32 @@ The key and the value have the same type. "One of many" looks up in a random one
 - **Elements of a range read once** (2026-12)
   - Slow: `flat_map` read every element twice, once for the key and once for the value. An iterator that builds its entries built each one twice.
   - Range of computed entries: 1.4-1.8x faster for strings, no clear change for `int`.
+
+- **Search without a jump on the comparison, for scalar keys** (2026-12): numbers, enumerations and pointers under a standard comparator
+  - Slow: `std::lower_bound` under MSVC jumps on the result of every key comparison. clang-cl compiles it to conditional moves, with a number of steps that depends on the key: its `int` lookup was 1.8-5.4x faster than MSVC's.
+  - Fix: `first += before ? half : 0`, with a number of steps that depends on the size alone. Every compiler and target must compile the selection to a conditional move.
+  - Measured in an experiment outside the repository: `find()` picked its search by the comparator type, so every variant ran in one binary. The lookup cases with 2 to 1'000'000 entries, MSVC 19.52 and clang-cl 22.1.3, two interleaved passes, the faster one.
+  - MSVC: 2.3-5.4x faster for a present key, 1.8-4.7x for an absent one from 8 entries, 1.3-2.6x in one of many.
+  - clang-cl compiles the ternary, and a mask in its place, back to a jump: 0.21-0.56x. With `UNPREDICTABLE` on the condition it keeps the conditional move: 1.1-2.3x faster.
+  - ARM64 (Raspberry Pi 4, listings only): GCC 14 and Clang 22 compile the ternary to a conditional select, with or without the hint. GCC's `std::lower_bound` jumps on every comparison there too.
+  - Cost: a lookup in one of many maps of one entry, 0.76-0.79x: the value's address waits for the key. Judged not to matter; the benchmark has no such size.
+  - Not for strings: 0.87-1.03x up to 1000 entries under MSVC, 0.70-0.84x above, 0.63-0.69x in one of many. With a jump the CPU starts on a guessed next key before the comparison ends; with a conditional move the next key's address waits for the whole comparison. Under clang-cl the same source runs either way, by the hint: for strings the conditional move is up to 1.5x slower.
+  - Rejected: a mask in place of the ternary. MSVC: 5-15% slower from 8 entries.
+  - Rejected: counting the keys smaller than the searched one, in maps of up to 8, 16 or 32 entries. No faster at any size, 1.6x slower at 16 entries and 2.2x at 32; MSVC does not vectorize the loop.
+  - Rejected: binary search down to 8 keys, then the count: 0.8-1.1x of the search above.
+- **Three-way search, for keys that are not trivially copyable** (2026-12): under a standard comparator, when `<=>` of the key and the argument gives a strong or weak ordering
+  - Slow: `find()` compared once more after the search, to tell a present key from the next larger one.
+  - Fix: one `<=>` per step. The search for an argument of the key's own type returns at the first equal key; for another type it goes on to the first of the keys it matches.
+  - The same experiment, with strings. With the early exit: MSVC 1.23-1.63x faster for a present key and 1.02-1.42x for an absent one, clang-cl 1.04-1.55x and 1.00-1.24x.
+  - Without it: MSVC 1.05-1.38x for a present key, 1.02-1.42x for an absent one, 1.14-1.17x in one of many. clang-cl: 1.01-1.24x up to 64 entries, 0.89-1.01x above, where two runs of the unchanged search differ by up to 1.1x.
+  - The loop must select the next position with a jump, see the previous entry. Each compiler turns one shape of the early-exit loop into conditional moves on the position, and that shape loses on large maps:
+    - first and last index: MSVC moves conditionally (0.84-0.87x for a present key at 1'000'000 entries, 0.72-0.88x for an absent one from 100'000); clang-cl jumps (1.07-1.59x present at every size, 0.94-1.28x absent).
+    - first index and count, the shape in use: MSVC jumps; clang-cl moves conditionally (0.83x present and 0.72x absent at 1'000'000) unless the less-than branch is `[[likely]]`. MSVC's choice ignores the attribute.
+  - Against the other three-way loops, the one in use is within 0.9-1.06x at every size, and two builds of the same loop differ that much. One pattern holds across sizes: under clang-cl, the first-and-last loop with the early exit is about 5% faster for a present key at 8 to 256 entries.
+
+### Open leads
+
+- GCC on x86: no listing read, nothing timed. On ARM64 its `std::lower_bound` jumps on every comparison, as MSVC's does.
+- Trivially copyable keys that are not scalars, such as a `std::string_view` or a small struct, keep `std::lower_bound`: neither new search is measured for them.
+- MSVC: an absent `int` key in a map of 4 entries is found no faster than before (4.4-4.8 ns against 4.7-5.0), while 2 and 8 entries gain 1.8-2.7x. clang-cl gains there too (3.0 to 1.7 ns).
+- `upper_bound()` and the search for the places of a few merged entries still use the standard algorithms.

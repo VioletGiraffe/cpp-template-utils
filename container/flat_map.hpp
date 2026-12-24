@@ -67,6 +67,35 @@ namespace FlatContainerInternal {
 	template <typename Key, typename Compare, typename Query>
 	using search_type = std::conditional_t<Transparent<Compare>, Query, Key>;
 
+	template <typename Compare, typename Key>
+	concept StandardLess = OneOf<Compare, std::less<>, std::less<Key>, std::ranges::less>;
+
+	template <typename Compare, typename Key>
+	concept StandardGreater = OneOf<Compare, std::greater<>, std::greater<Key>, std::ranges::greater>;
+
+	// True when a comparison takes about one instruction and reads no memory beyond the two values
+	// Only the standard comparators: any other may read memory, whatever the key type
+	template <typename Key, typename Compare, typename SearchedKey>
+	concept ComparesInRegisters = std::is_scalar_v<Key> && std::is_scalar_v<SearchedKey> && (StandardLess<Compare, Key> || StandardGreater<Compare, Key>);
+
+	// True when one <=> of a stored key and a searched one replaces two calls of the comparator
+	// Requires <=> to give the same order as the comparator, also when a program specializes std::less for its key type
+	// Only for keys that are not trivially copyable, such as those that own memory: the search jumps on every comparison, which is not measured for the others
+	// Not for a partial ordering: < and <=> disagree on unordered values
+	template <typename Key, typename Compare, typename SearchedKey>
+	concept ThreeWaySearchable = (StandardLess<Compare, Key> || StandardGreater<Compare, Key>) && !std::is_trivially_copyable_v<Key>
+		&& requires(const Key& stored, const SearchedKey& searched) { { stored <=> searched } -> OneOf<std::strong_ordering, std::weak_ordering>; };
+
+	// Less when the comparator puts the stored key first
+	template <typename Compare, typename Key, typename SearchedKey>
+	[[nodiscard]] FORCE_INLINE auto three_way_order(const Key& stored, const SearchedKey& searched)
+	{
+		if constexpr (StandardLess<Compare, Key>)
+			return stored <=> searched;
+		else
+			return 0 <=> (stored <=> searched);
+	}
+
 	// True for an argument that must become a Key before the search for its place, and not only when it is stored
 	// Numbers: the conversion may change the value, so the original can belong elsewhere than the stored key
 	// The pointer test is false for a Key and for a type derived from it: both are compared as they are
@@ -630,8 +659,27 @@ namespace FlatContainerInternal {
 		{
 			assert_not_batching();
 			const search_type<Query>& key = query;
-			return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
-				[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
+			if constexpr (FlatContainerInternal::ComparesInRegisters<Key, Compare, search_type<Query>>) {
+				// No jump depends on a comparison: with keys in no pattern, the CPU mispredicts half of such jumps, which costs more than the step
+				// The number of steps depends on the size alone, so the loop's own jump is predicted
+				// Every compiler and target must compile the selection to a conditional move, see container/performance.md
+				const Key* first = _keys.data();
+				size_type count = _keys.size();
+				if (count == 0)
+					return 0;
+
+				// The lower bound is in [first, first + count]
+				while (count > 1) {
+					const size_type half = count / 2;
+					const bool before = FlatContainerInternal::ordered_before(_compare, first[half - 1], key);
+					first += UNPREDICTABLE(before) ? half : 0;
+					count -= half;
+				}
+				return static_cast<size_type>(first - _keys.data()) + (FlatContainerInternal::ordered_before(_compare, *first, key) ? 1 : 0);
+			} else {
+				return static_cast<size_type>(std::lower_bound(_keys.begin(), _keys.end(), key,
+					[this](const Key& stored_key, const auto& searched_key) { return FlatContainerInternal::ordered_before(_compare, stored_key, searched_key); }) - _keys.begin());
+			}
 		}
 
 		template <typename Query>
@@ -650,20 +698,73 @@ namespace FlatContainerInternal {
 			return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
 		}
 
+		struct key_position
+		{
+			size_type index; // Of the entry with an equivalent key; without one, of the first entry that sorts after the key
+			bool found;
+		};
+
+		// For a query that matches several adjacent keys, the first of them
 		template <typename Query>
-		[[nodiscard]] size_type find_index(const Query& query) const
+		[[nodiscard]] key_position position_of_key(const Query& query) const
 		{
 			const search_type<Query>& key = query;
-			const auto index = lower_bound_index(key);
-			return matches_at(index, key) ? index : size();
+			if constexpr (FlatContainerInternal::ThreeWaySearchable<Key, Compare, search_type<Query>>) {
+				assert_not_batching();
+				size_type first = 0;
+				size_type count = _keys.size();
+				// Both loops must select the next position with a jump: the CPU then starts on a guessed key before the comparison ends
+				// With a conditional move, the next key's address waits for the whole comparison, see container/performance.md
+				if constexpr (std::same_as<search_type<Query>, Key>) {
+					// At most one key is equivalent, so the first hit ends the search
+					while (count > 0) {
+						const size_type half = count / 2;
+						const auto order = FlatContainerInternal::three_way_order<Compare>(_keys[first + half], key);
+						if (order == 0)
+							return checked_against_comparator({ first + half, true }, key);
+
+						// Not likelier than the other branch: the attribute keeps Clang on x86 from selecting with conditional moves
+						if (order < 0) [[likely]] {
+							first += half + 1;
+							count -= half + 1;
+						} else
+							count = half;
+					}
+					return checked_against_comparator({ first, false }, key);
+				} else {
+					bool found = false;
+					while (count > 0) {
+						const size_type half = count / 2;
+						const auto order = FlatContainerInternal::three_way_order<Compare>(_keys[first + half], key);
+						if (order < 0) {
+							first += half + 1;
+							count -= half + 1;
+						} else {
+							found = found || order == 0;
+							count = half;
+						}
+					}
+					return checked_against_comparator({ first, found }, key);
+				}
+			} else {
+				const auto index = lower_bound_index(key);
+				return { index, matches_at(index, key) };
+			}
+		}
+
+		// For a position found with <=>, which must give the comparator's order
+		template <typename SearchedKey>
+		[[nodiscard]] FORCE_INLINE key_position checked_against_comparator(key_position position, [[maybe_unused]] const SearchedKey& key) const
+		{
+			assert(position.index == lower_bound_index(key) && position.found == matches_at(position.index, key));
+			return position;
 		}
 
 		template <typename Query>
-		[[nodiscard]] std::pair<size_type, size_type> find_or_insertion_index(const Query& query) const
+		[[nodiscard]] size_type find_index(const Query& query) const
 		{
-			const search_type<Query>& key = query;
-			const auto index = lower_bound_index(key);
-			return { matches_at(index, key) ? index : size(), index };
+			const auto [index, found] = position_of_key(query);
+			return found ? index : size();
 		}
 
 		// A transparent comparator can match one query to several adjacent keys
@@ -672,16 +773,16 @@ namespace FlatContainerInternal {
 		[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
 		{
 			const search_type<Query>& key = query;
-			const auto first = lower_bound_index(key);
-			auto last = first;
 			if constexpr (std::same_as<search_type<Query>, Key>) {
-				if (matches_at(first, key))
-					++last;
+				const auto [index, found] = position_of_key(key);
+				return { index, index + (found ? 1 : 0) };
 			} else {
+				const auto first = lower_bound_index(key);
+				auto last = first;
 				while (matches_at(last, key))
 					++last;
+				return { first, last };
 			}
-			return { first, last };
 		}
 
 		// Compacts the vectors in a single pass: erasing one at a time relocates the tail once per removal
@@ -1377,12 +1478,12 @@ public:
 			Key converted_key = std::as_const(key);
 			return try_emplace(std::move(converted_key), std::forward<MappedArguments>(mapped_arguments)...);
 		} else {
-			const auto [existing_index, insertion_index] = find_or_insertion_index(key);
-			if (existing_index != size())
-				return { iterator(this, existing_index), false };
+			const auto [index, found] = position_of_key(key);
+			if (found)
+				return { iterator(this, index), false };
 
-			insert_entry(insertion_index, std::forward<KeyArgument>(key), std::forward<MappedArguments>(mapped_arguments)...);
-			return { iterator(this, insertion_index), true };
+			insert_entry(index, std::forward<KeyArgument>(key), std::forward<MappedArguments>(mapped_arguments)...);
+			return { iterator(this, index), true };
 		}
 	}
 
@@ -1496,7 +1597,7 @@ private:
 	using base::lower_bound_index;
 	using base::upper_bound_index;
 	using base::find_index;
-	using base::find_or_insertion_index;
+	using base::position_of_key;
 	using base::equal_range_indices;
 	using base::erase_entries_if;
 	using base::merge_appended_tail;
@@ -1738,12 +1839,12 @@ public:
 			Key converted_key = std::as_const(key);
 			return insert(std::move(converted_key));
 		} else {
-			const auto [existing_index, insertion_index] = find_or_insertion_index(key);
-			if (existing_index != size())
-				return { _keys.begin() + static_cast<difference_type>(existing_index), false };
+			const auto [index, found] = position_of_key(key);
+			if (found)
+				return { _keys.begin() + static_cast<difference_type>(index), false };
 
-			insert_key(insertion_index, std::forward<KeyArgument>(key));
-			return { _keys.begin() + static_cast<difference_type>(insertion_index), true };
+			insert_key(index, std::forward<KeyArgument>(key));
+			return { _keys.begin() + static_cast<difference_type>(index), true };
 		}
 	}
 
@@ -1842,7 +1943,7 @@ private:
 	using base::lower_bound_index;
 	using base::upper_bound_index;
 	using base::find_index;
-	using base::find_or_insertion_index;
+	using base::position_of_key;
 	using base::equal_range_indices;
 	using base::erase_entries_if;
 	using base::merge_appended_tail;

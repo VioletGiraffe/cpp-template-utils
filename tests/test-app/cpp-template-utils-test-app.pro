@@ -14,7 +14,8 @@ mac* | linux* | freebsd {
 }
 
 win*{
-	QMAKE_CXXFLAGS += /std:c++latest /permissive- /Zc:__cplusplus /utf-8
+	# /bigobj: flat_map_tests.cpp has more sections than the default object format holds
+	QMAKE_CXXFLAGS += /std:c++latest /permissive- /Zc:__cplusplus /utf-8 /bigobj
 
 	QMAKE_CXXFLAGS += /Zi /FS /MP
 	QMAKE_CXXFLAGS_WARN_ON = /W4 /wd4251

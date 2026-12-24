@@ -45,7 +45,8 @@ target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/..)
 target_link_libraries(${TARGET_NAME} PRIVATE catch2_runner)
 
 if (MSVC)
-	target_compile_options(${TARGET_NAME} PRIVATE /permissive- /Zc:__cplusplus /MP /W4)
+	# /bigobj: flat_map_tests.cpp has more sections than the default object format holds
+	target_compile_options(${TARGET_NAME} PRIVATE /permissive- /Zc:__cplusplus /MP /W4 /bigobj)
 	target_compile_definitions(${TARGET_NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 	target_compile_options(${TARGET_NAME} PRIVATE -Wall $<$<CXX_COMPILER_ID:GNU>:-Wno-maybe-uninitialized>) # False positives on std::optional and std::expected
