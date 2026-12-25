@@ -300,7 +300,7 @@ Against a vector of pairs in no order, searched from the front:
   | | no jump, `<=>` | 0.82-1.4 / 0.84-1.8 | 0.76-1.3 / 0.79-1.9 |
   | | no jump, `<=>`, early exit | 0.90-1.7 / 0.81-2.1 | 0.91-1.5 / 0.80-2.1 |
 
-  - The code in use, measured again after the change against a comparator that keeps `std::lower_bound`, the same way:
+  - The code in use, measured again after the change against a comparator that keeps `std::lower_bound`, the same way. The "flat keys" cases of the benchmark make this comparison for most of these keys, and for `int`, `std::shared_ptr` and `std::string`, with up to 10'000 entries:
 
   | Key | MSVC | clang-cl |
   |---|---|---|

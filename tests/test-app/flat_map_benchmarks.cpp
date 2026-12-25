@@ -8,13 +8,19 @@ RESTORE_COMPILER_WARNINGS
 #include "settle_heap.hpp"
 
 #include <algorithm>
+#include <assert.h>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <ranges>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -30,9 +36,10 @@ RESTORE_COMPILER_WARNINGS
 // Random choices are made outside every measured region.
 // Consecutive lookups don't depend on each other, so the CPU overlaps them: the figures are throughput, not the latency of one lookup.
 //
-// Two groups of cases:
+// Three groups of cases:
 //   "flat: ..."      - what the containers cost at each size, from 2 entries up: where flat_map is the right choice
 //   "flat bulk: ..." - operations on many entries at once, and the insertion paths that only some element types take
+//   "flat keys: ..." - lookups in a flat_map by the kinds of keys that take different searches, against std::lower_bound, with int values
 //
 // Run as `tests -# "[#flat_map_benchmarks]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`.
 // A figure is for a whole run of the case: divide by lookupCount, coldLookupCount or replacementCount, or by the size in the name.
@@ -102,8 +109,12 @@ template <Map Container> struct entryOf<Container> { using type = std::pair<type
 // Not value_type: its key is const in the node-based maps, and could not be moved from
 template <typename Container> using Entry = typename entryOf<Container>::type;
 
+// Not a standard comparator for flat_map: every search is std::lower_bound and one more comparison
+struct by_comparator : std::less<> {};
+
 template <typename Container> struct containerLabel;
 template <typename Key, typename Mapped> struct containerLabel<flat_map<Key, Mapped>> { static constexpr const char* name = "flat_map"; };
+template <typename Key, typename Mapped> struct containerLabel<flat_map<Key, Mapped, by_comparator>> { static constexpr const char* name = "std::lower_bound"; };
 template <typename Key, typename Mapped> struct containerLabel<std::map<Key, Mapped>> { static constexpr const char* name = "std::map"; };
 template <typename Key, typename Mapped> struct containerLabel<std::unordered_map<Key, Mapped>> { static constexpr const char* name = "std::unordered_map"; };
 template <typename Key, typename Mapped> struct containerLabel<linear_map<Key, Mapped>> { static constexpr const char* name = "linear vector"; };
@@ -113,6 +124,25 @@ template <typename Key> struct containerLabel<std::set<Key>> { static constexpr 
 template <typename T> struct typeLabel;
 template <> struct typeLabel<int> { static constexpr const char* name = "int"; };
 template <> struct typeLabel<std::string> { static constexpr const char* name = "string39"; };
+
+// The keys of the "flat keys" cases, besides int and std::string
+struct oneNumber
+{
+	int value;
+	auto operator<=>(const oneNumber&) const = default;
+};
+
+struct twoNumbers
+{
+	int high;
+	int low;
+	auto operator<=>(const twoNumbers&) const = default;
+};
+
+template <> struct typeLabel<oneNumber> { static constexpr const char* name = "struct of 1 int"; };
+template <> struct typeLabel<twoNumbers> { static constexpr const char* name = "struct of 2 int"; };
+template <> struct typeLabel<std::shared_ptr<const int>> { static constexpr const char* name = "shared_ptr"; };
+template <> struct typeLabel<std::string_view> { static constexpr const char* name = "string_view39"; };
 
 template <typename Container>
 [[nodiscard]] std::string caseName(size_t elementCount)
@@ -162,6 +192,29 @@ template <> std::string makeValue<std::string>(size_t index)
 		value += "0123456789abcdef"[(bits >> shift) & 0xF];
 
 	return value;
+}
+
+template <> oneNumber makeValue<oneNumber>(size_t index) { return { static_cast<int>(scrambled(index)) }; }
+// 4096 values of high: in the largest maps, many comparisons go on to low
+template <> twoNumbers makeValue<twoNumbers>(size_t index) { return { static_cast<int>(scrambled(index) >> 20), static_cast<int>(scrambled(index) & 0xFFFFF) }; }
+
+// Without an owner, so that copying a key changes no reference count
+template <> std::shared_ptr<const int> makeValue<std::shared_ptr<const int>>(size_t index)
+{
+	static const std::vector<int> pointees(32'768);
+	assert(index < pointees.size());
+	// The multiplier is odd and the size is a power of two, so different indices give different pointers
+	return { std::shared_ptr<const int>{}, pointees.data() + index * 20'021 % pointees.size() };
+}
+
+// Views into strings that never move
+template <> std::string_view makeValue<std::string_view>(size_t index)
+{
+	static std::deque<std::string> strings;
+	while (strings.size() <= index)
+		strings.push_back(makeValue<std::string>(strings.size()));
+
+	return strings[index];
 }
 
 [[nodiscard]] uint64_t valueOf(int item) noexcept { return static_cast<uint64_t>(item); }
@@ -701,6 +754,26 @@ TEST_CASE("Benchmark - flat: find an absent key", "[!benchmark]")
 TEST_CASE("Benchmark - flat: find in one of many", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(MAPS_AND_LINEAR, benchmarkFindInOneOfMany);
+}
+
+#define SEARCHES(driver, Key) driver<flat_map<Key, int, by_comparator>>(); driver<flat_map<Key, int>>()
+#define RUN_FOR_EVERY_KEY(driver) \
+	settleHeap(); \
+	SEARCHES(driver, int); \
+	SEARCHES(driver, oneNumber); \
+	SEARCHES(driver, twoNumbers); \
+	SEARCHES(driver, std::shared_ptr<const int>); \
+	SEARCHES(driver, std::string_view); \
+	SEARCHES(driver, std::string)
+
+TEST_CASE("Benchmark - flat keys: find a present key", "[!benchmark]")
+{
+	RUN_FOR_EVERY_KEY(benchmarkFindPresent);
+}
+
+TEST_CASE("Benchmark - flat keys: find an absent key", "[!benchmark]")
+{
+	RUN_FOR_EVERY_KEY(benchmarkFindAbsent);
 }
 
 TEST_CASE("Benchmark - flat: iteration", "[!benchmark]")
