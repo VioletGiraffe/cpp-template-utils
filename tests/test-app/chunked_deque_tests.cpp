@@ -4,7 +4,14 @@ DISABLE_COMPILER_WARNINGS
 #include "3rdparty/catch2/catch.hpp"
 RESTORE_COMPILER_WARNINGS
 
+// Qt's keyword macros: the header must also compile after a Qt header
+#define slots
+#define signals public
+#define emit
 #include "container/chunked_deque.hpp"
+#undef slots
+#undef signals
+#undef emit
 
 #include <algorithm>
 #include <concepts>

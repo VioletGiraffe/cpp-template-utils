@@ -981,11 +981,11 @@ private:
 		item.~T();
 	}
 
-	// Moves the elements of `from` in `slots` into `to`, at consecutive slots from firstSlot, keeping their order.
-	static void relocateInto(Block& to, size_t firstSlot, Block& from, uint64_t slots) noexcept
+	// Moves the elements of `from` in `movedSlots` into `to`, at consecutive slots from firstSlot, keeping their order.
+	static void relocateInto(Block& to, size_t firstSlot, Block& from, uint64_t movedSlots) noexcept
 	{
 		size_t toSlot = firstSlot;
-		for (uint64_t rest = slots; rest != 0; rest &= rest - 1)
+		for (uint64_t rest = movedSlots; rest != 0; rest &= rest - 1)
 		{
 			assert((to.mask & bitOf(toSlot)) == 0);
 			relocateElement(to.address(toSlot), from.at(lowestSlot(rest)));
@@ -993,7 +993,7 @@ private:
 			++toSlot;
 		}
 
-		from.mask &= ~slots;
+		from.mask &= ~movedSlots;
 	}
 
 	// The elements to move by one slot, up or down, to free a slot next to an insertion point
