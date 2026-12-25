@@ -271,10 +271,59 @@ Against a vector of pairs in no order, searched from the front:
     - first and last index: MSVC moves conditionally (0.84-0.87x for a present key at 1'000'000 entries, 0.72-0.88x for an absent one from 100'000); clang-cl jumps (1.07-1.59x present at every size, 0.94-1.28x absent).
     - first index and count, the shape in use: MSVC jumps; clang-cl moves conditionally (0.83x present and 0.72x absent at 1'000'000) unless the less-than branch is `[[likely]]`. MSVC's choice ignores the attribute.
   - Against the other three-way loops, the one in use is within 0.9-1.06x at every size, and two builds of the same loop differ that much. One pattern holds across sizes: under clang-cl, the first-and-last loop with the early exit is about 5% faster for a present key at 8 to 256 entries.
+- **Search on `<=>` for class keys that are copied trivially** (2026-12): under a standard comparator, when `<=>` of the key and the argument gives a strong or weak ordering
+  - Slow: these keys were searched with `std::lower_bound` and one more comparison after it.
+  - Fix: ranges, such as `std::string_view`, take the jumping loop of the previous entry. Other keys of up to two pointers in size take the search without a jump, on the result of `<=>` and with no comparison after it, if the argument is such a type too. The rest keep `std::lower_bound`: no such key is measured.
+  - "Copied trivially" means the copy constructor: `std::pair` of two numbers is trivially copyable in MSVC's library only.
+  - Measured in the experiment above. Five key shapes, 2 to 1'000'000 entries, the fastest sample of two passes. A figure is the time of `std::lower_bound` over the variant's, for a present key / an absent one.
+  - The searches: the three-way loop that jumps, with the early exit; without a jump on `<` (in use for scalars); without a jump on the result of `<=>`; the latter with the early exit.
+
+  | Key | Search | MSVC | clang-cl |
+  |---|---|---|---|
+  | Struct of one `int` | jump, `<=>`, early exit | 1.02-1.50 / 0.91-1.02 | 0.23-1.33 / 0.19-0.90 |
+  | | no jump, `<` | 0.97-2.1 / 0.93-3.5 | 1.07-2.5 / 0.94-1.6 |
+  | | no jump, `<=>` | 1.09-2.1 / 1.9-3.9 | 1.2-2.9 / 1.2-3.0 |
+  | | no jump, `<=>`, early exit | 1.4-3.0 / 2.4-5.1 | 0.43-1.2 / 1.3-3.1 |
+  | Struct of two `int` | jump, `<=>`, early exit | 1.1-1.5 / 0.96-1.2 | 1.00-1.9 / 0.85-1.3 |
+  | | no jump, `<` | 1.05-2.2 / 1.07-3.7 | 1.5-3.0 / 0.90-2.8 |
+  | | no jump, `<=>` | 1.3-2.4 / 1.6-4.6 | 1.2-1.6 / 0.98-5.5 |
+  | | no jump, `<=>`, early exit | 1.3-2.5 / 1.6-4.4 | 1.2-1.7 / 0.82-4.4 |
+  | Struct of two `uint64_t` | jump, `<=>`, early exit | 1.02-1.4 / 0.89-1.06 | 0.98-1.6 / 0.89-1.2 |
+  | | no jump, `<` | 1.09-2.1 / 1.00-2.6 | 1.5-2.7 / 0.82-2.7 |
+  | | no jump, `<=>` | 1.4-2.1 / 1.4-3.4 | 1.2-2.5 / 1.4-4.2 |
+  | | no jump, `<=>`, early exit | 1.3-2.4 / 1.5-3.7 | 1.3-2.3 / 1.3-3.3 |
+  | `std::array<char, 16>` | jump, `<=>`, early exit | 1.03-1.5 / 1.00-1.2 | 1.02-1.6 / 0.96-1.1 |
+  | | no jump, `<` | 0.83-1.2 / 0.75-1.5 | 0.92-1.09 / 0.87-0.99 |
+  | | no jump, `<=>` | 0.96-1.4 / 1.1-2.3 | 0.94-1.3 / 0.88-2.6 |
+  | | no jump, `<=>`, early exit | 1.1-1.9 / 1.3-2.4 | 1.03-1.8 / 1.3-2.5 |
+  | `std::string_view` | jump, `<=>`, early exit | 1.2-1.7 / 1.1-1.4 | 1.06-1.5 / 1.02-1.2 |
+  | | no jump, `<` | 0.73-1.02 / 0.72-1.02 | 0.75-0.93 / 0.72-0.88 |
+  | | no jump, `<=>` | 0.82-1.4 / 0.84-1.8 | 0.76-1.3 / 0.79-1.9 |
+  | | no jump, `<=>`, early exit | 0.90-1.7 / 0.81-2.1 | 0.91-1.5 / 0.80-2.1 |
+
+  - The code in use, measured again after the change against a comparator that keeps `std::lower_bound`, the same way:
+
+  | Key | MSVC | clang-cl |
+  |---|---|---|
+  | Struct of one `int` | 1.00-2.1 / 2.0-3.9 | 1.03-2.3 / 1.2-3.7 |
+  | Struct of two `int` | 1.2-2.3 / 1.6-4.9 | 1.05-1.5 / 1.1-4.6 |
+  | Struct of two `uint64_t` | 0.95-2.1 / 1.4-3.3 | 1.2-2.4 / 1.4-4.4 |
+  | `std::array<char, 16>` | 1.03-1.4 / 0.99-1.2 | 1.03-1.5 / 0.99-1.2 |
+  | `std::string_view` | 1.1-1.8 / 1.07-1.3 | 1.04-1.6 / 0.95-1.2 |
+
+  - Only the search without a jump on the result of `<=>`, without the early exit, stays at 0.98x or above for every struct under both compilers.
+  - The jumping loop makes the struct of one `int` 2-5x slower under clang-cl, which compiles `std::lower_bound` for it to conditional moves. A repeat of the run gave the same figures within 10%.
+  - `std::string_view` gains only from the jumping loop; the searches without a jump lose up to 1.4x on large maps.
+  - `std::array<char, 16>` gains most from the early exit without a jump. The jumping loop, which it takes as a range, is at 0.96x or above.
+  - Listings: the jumping loop is one compare and a jump on its result per step for the struct of one `int`, under both compilers. MSVC computes that struct's `<` from the result of its defaulted `<=>`, with a jump on equality in every step.
+  - No trait shows whether a comparison follows a pointer. A range (`begin()` and `end()`) and the size separate the shapes measured here. A small class that compares what its pointer refers to, such as `std::type_index`, takes the search without a jump: by the figures of `std::string_view`, up to 1.3x slower than `std::lower_bound` on large maps.
 
 ### Open leads
 
 - GCC on x86: no listing read, nothing timed. On ARM64 its `std::lower_bound` jumps on every comparison, as MSVC's does.
-- Trivially copyable keys that are not scalars, such as a `std::string_view` or a small struct, keep `std::lower_bound`: neither new search is measured for them.
-- MSVC: an absent `int` key in a map of 4 entries is found no faster than before (4.4-4.8 ns against 4.7-5.0), while 2 and 8 entries gain 1.8-2.7x. clang-cl gains there too (3.0 to 1.7 ns).
+- Small keys that are not copied trivially, such as `std::shared_ptr`, take the jumping loop, though they compare like a number. `std::shared_ptr` keys, by the same measure: MSVC 0.88-1.3 / 0.92-1.08, clang-cl 0.89-1.3 / 0.81-1.5. The search without a jump is not measured for them; with the jumping loop they take 0.8-2.2x (present) and 2.6-3.9x (absent) the time of the struct of one `int` under MSVC, 2.6-4.9x and 3.1-6.3x under clang-cl. Part of that is their size, 16 bytes against 4.
+- Plain `int` keys do not gain from the search on the result of `<=>` (same experiment; a figure is the time of the search in use over its time):
+  - MSVC: 0.34-0.54x for a present key, 0.66-0.70x in one of many; for an absent key 1.1-2.1x up to 16 entries and 0.75-0.87x from 32. With the early exit: 0.46-0.85x for a present key.
+  - clang-cl: 0.96-1.25x for a present key, 1.04-2.0x for an absent one; with the early exit 0.44-0.95x for a present key.
+- MSVC: an absent `int` key in a map of 4 entries is found no faster than before (4.4-4.8 ns against 4.7-5.0), while 2 and 8 entries gain 1.8-2.7x. clang-cl gains there too (3.0 to 1.7 ns). The search on the result of `<=>`, which compares nothing after the search, takes 2.1 ns there under MSVC.
 - `upper_bound()` and the search for the places of a few merged entries still use the standard algorithms.

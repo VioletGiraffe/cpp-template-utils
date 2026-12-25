@@ -7,6 +7,7 @@ RESTORE_COMPILER_WARNINGS
 #include "container/flat_map.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <compare>
 #include <concepts>
@@ -3746,6 +3747,35 @@ namespace {
 		}
 	};
 
+	struct small_id
+	{
+		int value;
+		auto operator<=>(const small_id&) const = default;
+		// As a query, a number is equivalent to one id
+		[[nodiscard]] std::strong_ordering operator<=>(int number) const { return value <=> number; }
+	};
+
+	struct small_point
+	{
+		int x;
+		int y;
+		auto operator<=>(const small_point&) const = default;
+	};
+
+	// As a query, equivalent to every point with this x
+	struct point_column
+	{
+		int x;
+		[[nodiscard]] friend std::strong_ordering operator<=>(const small_point& point, const point_column& column) { return point.x <=> column.x; }
+	};
+
+	// Trivially copied, and larger than two pointers
+	struct wide_id
+	{
+		uint64_t parts[3];
+		auto operator<=>(const wide_id&) const = default;
+	};
+
 	[[nodiscard]] std::string padded_key(size_t rank)
 	{
 		std::string digits = std::to_string(rank);
@@ -3800,11 +3830,6 @@ TEST_CASE("flat containers pick the search by the comparator and by the types of
 		bool operator()(int left, int right) const { return left < right; }
 	};
 	enum class color { red, green };
-	struct id
-	{
-		int value;
-		auto operator<=>(const id&) const = default;
-	};
 
 	static_assert(ComparesInRegisters<int, std::less<>, int>);
 	static_assert(ComparesInRegisters<unsigned, std::less<>, int>);
@@ -3814,20 +3839,39 @@ TEST_CASE("flat containers pick the search by the comparator and by the types of
 	static_assert(!ComparesInRegisters<int, custom_less, int>);
 	static_assert(!ComparesInRegisters<std::string, std::less<>, std::string>);
 
-	static_assert(ThreeWaySearchable<std::string, std::less<>, std::string>);
-	static_assert(ThreeWaySearchable<std::string, std::less<>, std::string_view>);
-	static_assert(ThreeWaySearchable<std::string, std::less<>, char[4]>);
-	static_assert(ThreeWaySearchable<std::string, std::greater<std::string>, std::string>);
-	static_assert(ThreeWaySearchable<std::string, std::less<>, string_prefix>);
-	static_assert(ThreeWaySearchable<std::pair<std::string, int>, std::less<>, std::pair<std::string, int>>);
-	static_assert(!ThreeWaySearchable<std::string, std::less<>, int>);
-	static_assert(!ThreeWaySearchable<int, std::less<>, int>);
-	static_assert(!ThreeWaySearchable<const char*, std::less<>, char[4]>);
-	// Trivially copyable keys, whether their comparison reads memory or not
-	static_assert(!ThreeWaySearchable<std::string_view, std::less<>, std::string_view>);
-	static_assert(!ThreeWaySearchable<id, std::less<>, id>);
-	static_assert(!ThreeWaySearchable<std::pair<double, int>, std::less<>, std::pair<double, int>>);
-	static_assert(!ThreeWaySearchable<std::string, first_member_less, std::string>);
+	static_assert(ThreeWaySearchWithJumps<std::string, std::less<>, std::string>);
+	static_assert(ThreeWaySearchWithJumps<std::string, std::less<>, std::string_view>);
+	static_assert(ThreeWaySearchWithJumps<std::string, std::less<>, char[4]>);
+	static_assert(ThreeWaySearchWithJumps<std::string, std::greater<std::string>, std::string>);
+	static_assert(ThreeWaySearchWithJumps<std::string, std::less<>, string_prefix>);
+	static_assert(ThreeWaySearchWithJumps<std::pair<std::string, int>, std::less<>, std::pair<std::string, int>>);
+	static_assert(ThreeWaySearchWithJumps<std::string_view, std::less<>, std::string_view>);
+	static_assert(ThreeWaySearchWithJumps<std::string_view, std::less<>, std::string>);
+	static_assert(ThreeWaySearchWithJumps<std::array<char, 16>, std::less<>, std::array<char, 16>>);
+	static_assert(ThreeWaySearchWithJumps<std::array<char, 64>, std::less<>, std::array<char, 64>>);
+	static_assert(!ThreeWaySearchWithJumps<std::string, std::less<>, int>);
+	static_assert(!ThreeWaySearchWithJumps<std::string, first_member_less, std::string>);
+
+	static_assert(ThreeWaySearchWithoutJumps<small_id, std::less<>, small_id>);
+	static_assert(ThreeWaySearchWithoutJumps<small_id, std::greater<small_id>, small_id>);
+	static_assert(ThreeWaySearchWithoutJumps<small_id, std::less<>, int>);
+	static_assert(ThreeWaySearchWithoutJumps<small_point, std::ranges::less, small_point>);
+	static_assert(ThreeWaySearchWithoutJumps<small_point, std::less<>, point_column>);
+	static_assert(ThreeWaySearchWithoutJumps<std::pair<int, int>, std::less<>, std::pair<int, int>>);
+	static_assert(!ThreeWaySearchWithoutJumps<std::string_view, std::less<>, std::string_view>);
+	static_assert(!ThreeWaySearchWithoutJumps<std::pair<int, int>, first_member_less, std::pair<int, int>>);
+
+	// std::ranges::less does not take these arguments, though <=> does
+	static_assert(!ThreeWayReplacesComparator<small_point, std::ranges::less, point_column>);
+	static_assert(!ThreeWayReplacesComparator<std::string, std::ranges::less, string_prefix>);
+
+	// By the comparator: large keys, partial orderings, and scalar keys with any argument
+	static_assert(!ThreeWaySearchWithJumps<wide_id, std::less<>, wide_id> && !ThreeWaySearchWithoutJumps<wide_id, std::less<>, wide_id>);
+	using partially_ordered = std::pair<double, int>;
+	static_assert(!ThreeWaySearchWithJumps<partially_ordered, std::less<>, partially_ordered> && !ThreeWaySearchWithoutJumps<partially_ordered, std::less<>, partially_ordered>);
+	static_assert(!ThreeWaySearchWithJumps<int, std::less<>, int> && !ThreeWaySearchWithoutJumps<int, std::less<>, int>);
+	static_assert(!ThreeWaySearchWithJumps<int, std::less<>, small_id> && !ThreeWaySearchWithoutJumps<int, std::less<>, small_id>);
+	static_assert(!ThreeWaySearchWithJumps<const char*, std::less<>, char[4]> && !ThreeWaySearchWithoutJumps<const char*, std::less<>, char[4]>);
 }
 
 TEST_CASE("flat containers search by the comparator when <=> returns a type of its own", "[flat-map][flat-set]")
@@ -3838,22 +3882,19 @@ TEST_CASE("flat containers search by the comparator when <=> returns a type of i
 		int difference;
 		operator std::weak_ordering() const { return difference <=> 0; }
 	};
-	// The string makes the key not trivially copyable: any other key is searched by the comparator already
 	struct key
 	{
 		int value;
-		std::string text;
 		custom_ordering operator<=>(const key& other) const { return { value - other.value }; }
 		bool operator<(const key& other) const { return value < other.value; }
 	};
-	static_assert(!std::is_trivially_copyable_v<key>);
-	static_assert(!FlatContainerInternal::ThreeWaySearchable<key, std::less<>, key>);
+	static_assert(!FlatContainerInternal::ThreeWayReplacesComparator<key, std::less<>, key>);
 
-	flat_set<key> set{ key{ 3, {} }, key{ 1, {} } };
-	CHECK(set.contains(key{ 1, {} }));
-	CHECK_FALSE(set.contains(key{ 2, {} }));
-	CHECK(set.insert(key{ 2, {} }).second);
-	CHECK(set.find(key{ 3, {} }) == set.begin() + 2);
+	flat_set<key> set{ key{ 3 }, key{ 1 } };
+	CHECK(set.contains(key{ 1 }));
+	CHECK_FALSE(set.contains(key{ 2 }));
+	CHECK(set.insert(key{ 2 }).second);
+	CHECK(set.find(key{ 3 }) == set.begin() + 2);
 }
 
 TEST_CASE("flat container searches find every key and every place at every size", "[flat-map][flat-set]")
@@ -3892,6 +3933,44 @@ TEST_CASE("flat container searches find every key and every place at every size"
 		check_searches_at_every_size<flat_set<std::string>>(padded_key, [](const std::string& key) { return std::string_view{ key }; });
 		check_searches_at_every_size<flat_set<std::string>>(padded_key, [](const std::string& key) { return key.c_str(); });
 		check_searches_at_every_size<flat_set<std::string, std::greater<>>>(padded_key, [](const std::string& key) { return std::string_view{ key }; });
+	}
+
+	SECTION("small classes")
+	{
+		const auto make_id = [](size_t rank) { return small_id{ static_cast<int>(rank) * 3 - 700 }; };
+		check_searches_at_every_size<flat_set<small_id>>(make_id);
+		check_searches_at_every_size<flat_set<small_id, std::greater<>>>(make_id);
+		check_searches_at_every_size<flat_set<small_id, std::less<small_id>>>(make_id);
+		check_searches_at_every_size<flat_set<small_id>>(make_id, [](const small_id& key) { return key.value; });
+		check_searches_at_every_size<flat_set<small_id, std::greater<>>>(make_id, [](const small_id& key) { return key.value; });
+
+		// Keys that differ in the second member only, and in both
+		check_searches_at_every_size<flat_set<small_point>>([](size_t rank) { return small_point{ static_cast<int>(rank / 3) - 100, static_cast<int>(rank % 3) }; });
+		check_searches_at_every_size<flat_set<std::pair<int, int>, std::ranges::greater>>([](size_t rank) { return std::pair{ static_cast<int>(rank / 3), static_cast<int>(rank % 3) }; });
+	}
+
+	SECTION("ranges that are copied trivially")
+	{
+		static const std::vector<std::string> texts = [] {
+			std::vector<std::string> keys;
+			for (size_t rank = 0; rank <= 2001; ++rank)
+				keys.push_back(padded_key(rank));
+			return keys;
+		}();
+		const auto make_view = [](size_t rank) { return std::string_view{ texts[rank] }; };
+		check_searches_at_every_size<flat_set<std::string_view>>(make_view);
+		check_searches_at_every_size<flat_set<std::string_view, std::greater<>>>(make_view);
+		check_searches_at_every_size<flat_set<std::string_view>>(make_view, [](std::string_view key) { return std::string{ key }; });
+		check_searches_at_every_size<flat_set<std::array<char, 16>>>([](size_t rank) {
+			std::array<char, 16> key{};
+			std::ranges::copy(texts[rank], key.begin());
+			return key;
+		});
+	}
+
+	SECTION("large keys that are copied trivially")
+	{
+		check_searches_at_every_size<flat_set<wide_id>>([](size_t rank) { return wide_id{ { rank / 9, rank / 3 % 3, rank % 3 } }; });
 	}
 
 	SECTION("keys that <=> orders only partially")
@@ -3948,6 +4027,32 @@ TEST_CASE("flat containers insert single string keys at their places", "[flat-ma
 	CHECK(descending_set.size() == 1000);
 }
 
+TEST_CASE("flat containers insert single small class keys at their places", "[flat-map][flat-set]")
+{
+	// 37 is coprime to 1000, so every rank comes up once, in no order
+	const auto scattered_point = [](size_t index) {
+		const int rank = static_cast<int>(index * 37 % 1000);
+		return small_point{ rank / 10, rank % 10 };
+	};
+
+	flat_map<small_point, size_t> map;
+	flat_set<small_point, std::greater<>> descending_set;
+	for (size_t index = 0; index < 1000; ++index) {
+		REQUIRE(map.try_emplace(scattered_point(index), index).second);
+		REQUIRE(descending_set.insert(scattered_point(index)).second);
+	}
+	CHECK(std::ranges::is_sorted(map.keys()));
+	CHECK(std::ranges::is_sorted(descending_set, std::greater<>{}));
+
+	for (size_t index = 0; index < 1000; ++index) {
+		REQUIRE(map.at(scattered_point(index)) == index);
+		REQUIRE_FALSE(map.try_emplace(scattered_point(index), size_t{ 0 }).second);
+		REQUIRE_FALSE(descending_set.insert(scattered_point(index)).second);
+	}
+	CHECK(map.size() == 1000);
+	CHECK(descending_set.size() == 1000);
+}
+
 TEST_CASE("flat containers find the first of several keys that a <=> argument matches", "[flat-map][flat-set]")
 {
 	const flat_set<std::string> set{ "a1", "a2", "b1", "b2", "b3", "b4", "b5", "c1" };
@@ -3973,4 +4078,26 @@ TEST_CASE("flat containers find the first of several keys that a <=> argument ma
 	CHECK(map.at(string_prefix{ "b" }) == 2);
 	CHECK(map.erase(string_prefix{ "b" }) == 2);
 	CHECK((map.keys() == std::vector<std::string>{ "a1", "c1" }));
+
+	// Every position and length of the matching keys, for the search that compares nothing after its loop
+	for (int size = 0; size <= 12; ++size) {
+		for (int first = 0; first <= size; ++first) {
+			for (int last = first; last <= size; ++last) {
+				flat_set<small_point> points;
+				flat_set<small_point, std::greater<>> descending_points;
+				for (int index = 0; index < size; ++index) {
+					points.insert(small_point{ index < first ? 1 : index < last ? 2 : 3, index });
+					descending_points.insert(small_point{ index < first ? 3 : index < last ? 2 : 1, -index });
+				}
+
+				const bool found = points.find(point_column{ 2 }) == (first == last ? points.end() : points.begin() + first);
+				const bool found_descending = descending_points.find(point_column{ 2 }) == (first == last ? descending_points.end() : descending_points.begin() + first);
+				if (!found || !found_descending) {
+					CAPTURE(size, first, last);
+					CHECK(found);
+					CHECK(found_descending);
+				}
+			}
+		}
+	}
 }

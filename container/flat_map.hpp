@@ -12,6 +12,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -80,11 +81,31 @@ namespace FlatContainerInternal {
 
 	// True when one <=> of a stored key and a searched one replaces two calls of the comparator
 	// Requires <=> to give the same order as the comparator, also when a program specializes std::less for its key type
-	// Only for keys that are not trivially copyable, such as those that own memory: the search jumps on every comparison, which is not measured for the others
 	// Not for a partial ordering: < and <=> disagree on unordered values
+	// The comparator must accept the argument too: std::ranges::less rejects some that <=> takes, and only the asserts of a debug build call it
 	template <typename Key, typename Compare, typename SearchedKey>
-	concept ThreeWaySearchable = (StandardLess<Compare, Key> || StandardGreater<Compare, Key>) && !std::is_trivially_copyable_v<Key>
-		&& requires(const Key& stored, const SearchedKey& searched) { { stored <=> searched } -> OneOf<std::strong_ordering, std::weak_ordering>; };
+	concept ThreeWayReplacesComparator = (StandardLess<Compare, Key> || StandardGreater<Compare, Key>)
+		&& requires(const Compare& compare, const Key& stored, const SearchedKey& searched) {
+			compare(stored, searched);
+			{ stored <=> searched } -> OneOf<std::strong_ordering, std::weak_ordering>;
+		};
+
+	// Not std::is_trivially_copyable: std::pair of two numbers has that property in MSVC's library only
+	template <typename T>
+	concept TriviallyCopied = std::is_trivially_copy_constructible_v<T>;
+
+	// For keys whose comparison is long or likely to read other memory: those that own something, and ranges, such as std::string_view
+	template <typename Key, typename Compare, typename SearchedKey>
+	concept ThreeWaySearchWithJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && (!TriviallyCopied<Key> || std::ranges::range<Key>);
+
+	// A comparison of two such values is expected to take a few instructions and to read no other memory
+	// No trait shows that. Also true for a small class that compares what its pointer refers to, such as std::type_index: slower than the comparator on large maps
+	template <typename T>
+	concept SmallValue = TriviallyCopied<T> && !std::ranges::range<T> && sizeof(T) <= 2 * sizeof(void*);
+
+	// Not for scalar keys: MSVC compiles <=> of two numbers to slower code than <
+	template <typename Key, typename Compare, typename SearchedKey>
+	concept ThreeWaySearchWithoutJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && !std::is_scalar_v<Key> && SmallValue<Key> && SmallValue<SearchedKey>;
 
 	// Less when the comparator puts the stored key first
 	template <typename Compare, typename Key, typename SearchedKey>
@@ -709,7 +730,26 @@ namespace FlatContainerInternal {
 		[[nodiscard]] key_position position_of_key(const Query& query) const
 		{
 			const search_type<Query>& key = query;
-			if constexpr (FlatContainerInternal::ThreeWaySearchable<Key, Compare, search_type<Query>>) {
+			if constexpr (FlatContainerInternal::ThreeWaySearchWithoutJumps<Key, Compare, search_type<Query>>) {
+				assert_not_batching();
+				const Key* first = _keys.data();
+				size_type count = _keys.size();
+				if (count == 0)
+					return { 0, false };
+
+				// As in lower_bound_index()
+				// No early exit: under Clang it makes the search for a present key of one number up to 2.3x slower, see container/performance.md
+				while (count > 1) {
+					const size_type half = count / 2;
+					const bool before = FlatContainerInternal::three_way_order<Compare>(first[half - 1], key) < 0;
+					first += UNPREDICTABLE(before) ? half : 0;
+					count -= half;
+				}
+
+				// *first sorts before the key only when all keys do, so the entry after it needs no comparison
+				const auto order = FlatContainerInternal::three_way_order<Compare>(*first, key);
+				return checked_against_comparator({ static_cast<size_type>(first - _keys.data()) + (order < 0 ? 1 : 0), order == 0 }, key);
+			} else if constexpr (FlatContainerInternal::ThreeWaySearchWithJumps<Key, Compare, search_type<Query>>) {
 				assert_not_batching();
 				size_type first = 0;
 				size_type count = _keys.size();
