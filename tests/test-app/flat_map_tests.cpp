@@ -1640,7 +1640,11 @@ TEST_CASE("flat_map with move-only keys or values works with the standard range 
 
 		flat_map<pointer, bool> flags;
 		flags.try_emplace(std::make_unique<int>(1), false);
-		std::ranges::for_each(flags, [](auto&& entry) { entry.second = true; });
+		std::ranges::for_each(flags, [](auto&& entry) {
+			// The GCC 14.2 of Ubuntu 24.04 also compiles the call for a const entry: in C++20, its bool can't be assigned to
+			if constexpr (requires { entry.second = true; })
+				entry.second = true;
+		});
 		CHECK(flags.begin()->second == true);
 	}
 
