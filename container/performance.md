@@ -209,7 +209,7 @@ Against a vector of pairs in no order, searched from the front:
   - Fix: `move_entries()`, `insert_key()` and `append_key()` have the block only for the types that need it.
   - Erasing and inserting in `flat_set<int>`: 1.2x faster at 16 entries, nothing from 64 up. Strings and `flat_map`: no clear change.
 - **Shared base class of `flat_map` and `flat_set`** (2026-12): no clear change, after two corrections. Under MSVC, code moved one function deeper can lose its inlining.
-  - `erase_if` on strings, every 8th entry: 0.77-0.83x while the move assignment of `std::string` was a call. `FORCE_INLINE_CALLS` in `move_entry()` restored it.
+  - `erase_if` on strings, every 8th entry: 0.77-0.83x while the move assignment of `std::string` was a call. `FORCE_INLINE_CALLS` in `move_entry()` restores it, but is commented out: with it, MSVC crashes on `QByteArray` under `/GL`.
   - `erase_if` on `int`: 0.62-0.84x while the predicate was a lambda passed by reference, whose captures were read from memory for every entry. `erase_entries_if()` takes the predicate itself.
 - **`erase_if` without a branch per entry** (2026-12), for keys and values that are trivially copyable and up to 16 bytes each
   - Slow: when the erased entries follow no pattern, the CPU mispredicts the branch on the predicate's result.

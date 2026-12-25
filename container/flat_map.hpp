@@ -422,7 +422,9 @@ namespace FlatContainerInternal {
 		}
 
 		// Used in loops over all entries, where MSVC would leave the move assignment of std::string as a call
-		FORCE_INLINE void move_entry(size_type to, size_type from) { FORCE_INLINE_CALLS { _keys[to] = std::move(_keys[from]); } }
+		// TODO: restore FORCE_INLINE_CALLS here and in key_value_storage when MSVC stops crashing with QByteArray
+		// C1001 under /GL when it force-inlines a dllimport function that calls another function, seen in MSVC 14.44 and 14.52
+		FORCE_INLINE void move_entry(size_type to, size_type from) { /*FORCE_INLINE_CALLS*/ { _keys[to] = std::move(_keys[from]); } }
 		FORCE_INLINE void append_entry_from(key_storage& source, size_type index) { _keys.emplace_back(std::move(source._keys[index])); }
 
 		void append_all_from(key_storage& source)
@@ -505,7 +507,7 @@ namespace FlatContainerInternal {
 		// See key_storage
 		FORCE_INLINE void move_entry(size_type to, size_type from)
 		{
-			FORCE_INLINE_CALLS {
+			/*FORCE_INLINE_CALLS*/ {
 				_keys[to] = std::move(_keys[from]);
 				_values[to] = std::move(_values[from]);
 			}
