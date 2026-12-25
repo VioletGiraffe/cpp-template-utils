@@ -3858,6 +3858,31 @@ TEST_CASE("flat containers pick the search by the comparator and by the types of
 	static_assert(ThreeWaySearchWithoutJumps<small_point, std::ranges::less, small_point>);
 	static_assert(ThreeWaySearchWithoutJumps<small_point, std::less<>, point_column>);
 	static_assert(ThreeWaySearchWithoutJumps<std::pair<int, int>, std::less<>, std::pair<int, int>>);
+
+	// Small keys that are not copied trivially: only if they are known to compare quickly
+	struct shared_text
+	{
+		std::shared_ptr<const std::string> text;
+		std::strong_ordering operator<=>(const shared_text& other) const { return *text <=> *other.text; }
+		bool operator==(const shared_text& other) const { return *text == *other.text; }
+	};
+	static_assert(sizeof(shared_text) <= 2 * sizeof(void*));
+	// Compares with nullptr, as a smart pointer does: by a conversion to const char*
+	struct text_from_literal : shared_text
+	{
+		text_from_literal(const char* characters) : shared_text{ std::make_shared<const std::string>(characters) } {}
+		std::strong_ordering operator<=>(const text_from_literal& other) const { return *text <=> *other.text; }
+		bool operator==(const text_from_literal& other) const { return *text == *other.text; }
+	};
+	static_assert(requires(const text_from_literal& key) { key == nullptr; });
+	static_assert(ThreeWaySearchWithJumps<text_from_literal, std::less<>, text_from_literal>);
+	static_assert(ThreeWaySearchWithJumps<shared_text, std::less<>, shared_text>);
+	static_assert(ThreeWaySearchWithJumps<std::tuple<shared_text>, std::less<>, std::tuple<shared_text>>);
+	static_assert(ThreeWaySearchWithoutJumps<std::tuple<std::unique_ptr<int>>, std::less<>, std::tuple<std::unique_ptr<int>>>);
+	static_assert(ThreeWaySearchWithoutJumps<std::shared_ptr<int>, std::less<>, std::shared_ptr<int>>);
+	static_assert(ThreeWaySearchWithoutJumps<std::unique_ptr<int>, std::greater<>, std::unique_ptr<int>>);
+	static_assert(ThreeWaySearchWithoutJumps<std::tuple<int, int>, std::less<>, std::tuple<int, int>>);
+	static_assert(!ThreeWaySearchWithJumps<std::shared_ptr<int>, std::less<>, std::shared_ptr<int>>);
 	static_assert(!ThreeWaySearchWithoutJumps<std::string_view, std::less<>, std::string_view>);
 	static_assert(!ThreeWaySearchWithoutJumps<std::pair<int, int>, first_member_less, std::pair<int, int>>);
 
@@ -3947,6 +3972,13 @@ TEST_CASE("flat container searches find every key and every place at every size"
 		// Keys that differ in the second member only, and in both
 		check_searches_at_every_size<flat_set<small_point>>([](size_t rank) { return small_point{ static_cast<int>(rank / 3) - 100, static_cast<int>(rank % 3) }; });
 		check_searches_at_every_size<flat_set<std::pair<int, int>, std::ranges::greater>>([](size_t rank) { return std::pair{ static_cast<int>(rank / 3), static_cast<int>(rank % 3) }; });
+
+		check_searches_at_every_size<flat_set<std::tuple<int, int>>>([](size_t rank) { return std::tuple{ static_cast<int>(rank / 3), static_cast<int>(rank % 3) }; });
+
+		static const auto numbers = std::make_shared<std::vector<int>>(2002);
+		const auto make_pointer = [](size_t rank) { return std::shared_ptr<int>(numbers, numbers->data() + rank); };
+		check_searches_at_every_size<flat_set<std::shared_ptr<int>>>(make_pointer);
+		check_searches_at_every_size<flat_set<std::shared_ptr<int>, std::greater<>>>(make_pointer);
 	}
 
 	SECTION("ranges that are copied trivially")

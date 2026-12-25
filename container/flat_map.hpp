@@ -90,22 +90,40 @@ namespace FlatContainerInternal {
 			{ stored <=> searched } -> OneOf<std::strong_ordering, std::weak_ordering>;
 		};
 
+	// Compared by address. The conversion to bool rules out a text class that const char* converts to: such a class compares with nullptr too
+	template <typename T>
+	concept SmartPointer = std::is_constructible_v<bool, const T&> && requires(const T& value) { { value == nullptr } -> std::convertible_to<bool>; };
+
+	// True when a comparison of two such values is expected to take a few instructions. A guess: the type does not show it
+	//   - false for a range, such as std::string_view: compared element by element
+	//   - true for a smart pointer
+	//   - false for any other class that is not copied trivially: may own what it compares, such as a text
+	// Wrongly true for a small class that is copied trivially and compares text, such as std::type_index: slower than the comparator on large maps
 	// Not std::is_trivially_copyable: std::pair of two numbers has that property in MSVC's library only
 	template <typename T>
-	concept TriviallyCopied = std::is_trivially_copy_constructible_v<T>;
-
-	// For keys whose comparison is long or likely to read other memory: those that own something, and ranges, such as std::string_view
-	template <typename Key, typename Compare, typename SearchedKey>
-	concept ThreeWaySearchWithJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && (!TriviallyCopied<Key> || std::ranges::range<Key>);
-
-	// A comparison of two such values is expected to take a few instructions and to read no other memory
-	// No trait shows that. Also true for a small class that compares what its pointer refers to, such as std::type_index: slower than the comparator on large maps
-	template <typename T>
-	concept SmallValue = TriviallyCopied<T> && !std::ranges::range<T> && sizeof(T) <= 2 * sizeof(void*);
+	[[nodiscard]] consteval bool compares_quickly()
+	{
+		if constexpr (std::ranges::range<T> || sizeof(T) > 2 * sizeof(void*))
+			return false;
+		else if constexpr (std::is_trivially_copy_constructible_v<T> || SmartPointer<T>)
+			return true;
+		else if constexpr (requires { std::tuple_size<T>::value; }) // std::tuple of two numbers is not copied trivially in MSVC's library
+			return []<std::size_t... Index>(std::index_sequence<Index...>) {
+				return (compares_quickly<std::remove_cvref_t<std::tuple_element_t<Index, T>>>() && ...);
+			}(std::make_index_sequence<std::tuple_size_v<T>>{});
+		else
+			return false;
+	}
 
 	// Not for scalar keys: MSVC compiles <=> of two numbers to slower code than <
 	template <typename Key, typename Compare, typename SearchedKey>
-	concept ThreeWaySearchWithoutJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && !std::is_scalar_v<Key> && SmallValue<Key> && SmallValue<SearchedKey>;
+	concept ThreeWaySearchWithoutJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && !std::is_scalar_v<Key>
+		&& compares_quickly<Key>() && compares_quickly<SearchedKey>();
+
+	// For keys whose comparison may be long: ranges, and those that own something
+	template <typename Key, typename Compare, typename SearchedKey>
+	concept ThreeWaySearchWithJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && !ThreeWaySearchWithoutJumps<Key, Compare, SearchedKey>
+		&& (std::ranges::range<Key> || !std::is_trivially_copy_constructible_v<Key>);
 
 	// Less when the comparator puts the stored key first
 	template <typename Compare, typename Key, typename SearchedKey>
