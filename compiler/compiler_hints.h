@@ -25,7 +25,7 @@
 
 // UNPREDICTABLE(condition): the condition is as often true as false, in no pattern, so selecting on it should compile to a conditional move, not a jump
 // MSVC has no such hint and decides by its own rules
-// No guarantee: Clang on ARM64 ignores it at -O3, see "The selection step" in container/performance.md
+// No guarantee: Clang on ARM64 ignores it at -O3, and GCC on x86-64 always, see "The selection step" in container/performance.md
 // The cast to bool: both built-ins take a long, which would cut off a wider integer or a fraction
 #if defined __clang__
 #define UNPREDICTABLE(condition) __builtin_unpredictable(static_cast<bool>(condition))

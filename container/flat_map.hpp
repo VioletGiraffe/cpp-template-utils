@@ -126,8 +126,8 @@ namespace FlatContainerInternal {
 		&& (std::ranges::range<Key> || !std::is_trivially_copy_constructible_v<Key>);
 
 	// Moves the pointer when the condition is true. Must be compiled to a conditional move for every compiler, target and key type
-	// Check the listings after any change here or to the loops that call it, see container/performance.md. An if statement is not the same:
-	// MSVC 19.52 compiles it to a jump for std::tuple keys
+	// Run scripts/check_search_codegen.py after any change here or to the loops that call it. See "The selection step" in container/performance.md
+	// An if statement is not the same: MSVC 19.52 and GCC 14 compile it to a jump for std::pair and std::tuple keys
 	template <typename T>
 	FORCE_INLINE void advance_without_jump(const T*& pointer, std::size_t distance, bool condition)
 	{
@@ -136,6 +136,15 @@ namespace FlatContainerInternal {
 		const T* next = pointer + distance;
 		__asm__("" : "+r"(next));
 		pointer = UNPREDICTABLE(condition) ? next : pointer;
+	#elif defined __GNUC__ && !defined __clang__ && defined __x86_64__
+		// GCC compiles the plain selection to a jump, in spite of the hint. The mask is the fastest form, but gets a jump for some class keys
+		if constexpr (std::is_scalar_v<T>)
+			pointer += (0 - static_cast<std::size_t>(condition)) & distance;
+		else {
+			// The empty statement hides from GCC how the condition is computed
+			__asm__("" : "+q"(condition));
+			pointer += UNPREDICTABLE(condition) ? distance : 0;
+		}
 	#else
 		pointer += UNPREDICTABLE(condition) ? distance : 0;
 	#endif

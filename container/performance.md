@@ -262,6 +262,9 @@ Against a vector of pairs in no order, searched from the front:
   - Rejected: a mask in place of the ternary. MSVC: 5-15% slower from 8 entries.
   - Rejected: counting the keys smaller than the searched one, in maps of up to 8, 16 or 32 entries. No faster at any size, 1.6x slower at 16 entries and 2.2x at 32; MSVC does not vectorize the loop.
   - Rejected: binary search down to 8 keys, then the count: 0.8-1.1x of the search above.
+  - Rejected: the search on the result of `<=>`, in use for small classes. A figure is the time of the search in use over its time.
+    - MSVC: 0.34-0.54x for a present key, 0.66-0.70x in one of many; for an absent key 1.1-2.1x up to 16 entries and 0.75-0.87x from 32. With the early exit: 0.46-0.85x for a present key.
+    - clang-cl: 0.96-1.25x for a present key, 1.04-2.0x for an absent one; with the early exit 0.44-0.95x for a present key.
 - **Three-way search, for keys that are not trivially copyable** (2026-12): under a standard comparator, when `<=>` of the key and the argument gives a strong or weak ordering
   - Slow: `find()` compared once more after the search, to tell a present key from the next larger one.
   - Fix: one `<=>` per step. The search for an argument of the key's own type returns at the first equal key; for another type it goes on to the first of the keys it matches.
@@ -340,22 +343,31 @@ Against a vector of pairs in no order, searched from the front:
 
 ### The selection step
 
-`advance_without_jump()` moves the search to its next position. Each compiler decides for itself between a jump and a conditional move, by the form of the source, the type of the key, the target and the optimization level; `UNPREDICTABLE` is a hint and no guarantee. Listings, 2026-12, for `int`, `double`, `float`, `unsigned char` and a 16-byte struct compared by its pointer; MSVC with the key types of the list below, in the header itself:
+`advance_without_jump()` moves the search to its next position. Each compiler decides for itself between a jump and a conditional move, by the form of the source, the type of the key, the target and the optimization level; `UNPREDICTABLE` is a hint and no guarantee. Listings, 2026-12, for `int`, `double`, `float`, `unsigned char` and a 16-byte struct compared by its pointer; GCC and MSVC with the key types of `tests/codegen/flat_map_search.cpp` too, in the header itself. An empty cell: not checked.
 
-| Form | GCC 14, ARM64 | Clang 22, ARM64 Linux, `-O3` | Clang 22, x86-64 | MSVC 19.52 |
-|---|---|---|---|---|
-| `first += before ? half : 0`, no hint | no jump | jump | jump | no jump |
-| The same with the hint, in use but for Clang on ARM64 | no jump | jump | no jump | no jump |
-| `first = before ? first + half : first`, hint | no jump | jump | no jump | jump for `std::tuple` |
-| `if (before) first += half`, hint | no jump | jump for `float` and `double` | no jump | jump for `std::tuple` |
-| `half * before`, a mask, or an array of both positions | no jump | jump | jump | mask only: 5-15% slower |
-| `half` made opaque with an empty `asm`, then selected | jump for `float` and `double` | jump for `float` and `double` | no jump | |
-| The mask made opaque | no jump | no jump, 2 instructions longer | no jump, longer | |
-| The next position made opaque, then selected: in use for Clang on ARM64 | no jump | no jump | no jump | |
+| Form | GCC 14, ARM64 | GCC 14, x86-64 | Clang 22, ARM64 Linux, `-O3` | Clang 22, x86-64 | MSVC 19.52 |
+|---|---|---|---|---|---|
+| 1. `first += before ? half : 0`, no hint | jump for `std::pair` at `-O3` | jump, but for structs of two members | jump | jump | no jump |
+| 2. The same with the hint | jump for `std::pair` at `-O3` | as 1 | jump | no jump | no jump |
+| 3. `first = before ? first + half : first`, hint | jump for keys of two members | | jump | no jump | jump for `std::pair` and `std::tuple` |
+| 4. `if (before) first += half`, hint | jump for keys of two members | jump | jump for `float` and `double` | no jump | jump for `std::pair` and `std::tuple` |
+| 5. `half * before` | jump for `std::pair` at `-O3`, 2 instructions longer | as 6 | jump | jump | |
+| 6. A mask: `(0 - before) & half` | no jump, key types above only | jump for `std::pair` at `-O3` | jump | jump | 5-15% slower than 1 |
+| 7. An array of both positions | no jump, key types above only | no jump, 3-5 instructions longer than 6 | jump | jump | |
+| 8. `half` made opaque with an empty `asm`, then selected | jump for `float` and `double` | | jump for `float` and `double` | no jump | |
+| 9. The mask made opaque | no jump, 2 instructions longer | no jump, up to 3 longer than 6 | no jump, 2 longer | no jump, longer | |
+| 10. `before` made opaque, then 2 | no jump, 2 instructions longer | no jump, 1-2 longer than 6 for numbers, up to 6 shorter for keys of two members | | | |
+| 11. The next position made opaque, then selected | jump for keys of two members and some others | the same, and for `float` and `double` | no jump | no jump | |
+
+In use: 6 for scalar keys and 10 for class keys with GCC on x86-64, 11 with Clang on ARM64, 2 with all others.
 
 - Clang for ARM64 has no jump at `-O2` for any form, and none at `-O3` when it targets an Apple M1. Apple's own compiler is not checked.
 - `unsigned char` keys have no jump in any form on ARM64.
-- Check a change in the listings of every compiler, at `-O2` and at `-O3`, for whole numbers, floating point, a struct of one member and of two, a smart pointer and `std::tuple`. CMake's Release is `-O3` for GCC and Clang.
+- Clang 20 on x86-64 Linux has no jump with form 2 either.
+- `scripts/check_search_codegen.py` finds such jumps. Run it with every compiler after a change to `advance_without_jump()` or to a loop that calls it: `check_search_codegen.py g++ clang++`, or `cl clang-cl` in a Visual Studio command prompt. It compiles `tests/codegen/flat_map_search.cpp`, which has a function for each kind of key, at `-O2` and `-O3`. CI runs it on Linux and macOS.
+  - Tried on known cases: it reports the ternary under Clang on ARM64, the `if` statement under MSVC, and the missing hint under clang-cl, and nothing for the code in use.
+  - A new kind of key that is searched without a jump needs a line in `flat_map_search.cpp`.
+  - It names one known jump and does not fail for it: `std::pair` keys under GCC on ARM64 at `-O3`, see "Open leads".
 - Check and time the header itself. A copy of the loop in an experiment got a jump where the header had none, under the same compiler and options.
 
 ### Lookups on ARM64
@@ -376,20 +388,62 @@ Raspberry Pi 4 (Cortex-A72, 1.8 GHz), GCC 14.2 and Clang 22.1.8, 2026-12. `find(
 - An absent `int` key in a map of 4 entries: 0.76x with GCC, 0.83-0.92x with Clang. MSVC gains nothing at that size either, see "Open leads".
 - The jumping loop is compiled to conditional selects by Clang, with `[[likely]]` in place. That costs nothing here: a jump forced with an empty `asm` statement was 0-5% slower at every size, and the first-and-last loop took the same time within 3%.
 
+### Lookups with GCC on x86-64
+
+GCC 14.2 at `-O3` in a virtual machine with Ubuntu 24.04 on an i5-12600KF, limited to the P-cores, 2026-12. The "flat keys" cases of the benchmark, 2 to 10'000 entries, pinned to one core, the forms interleaved, two passes, the fastest of 15 samples in each. The passes read within 1.10x in 90% of the cases. A figure is the time of `std::lower_bound` over that of the search with this form of the selection step, for a present key / an absent one:
+
+| Key | 2, the ternary | 6, the mask | 10, `before` opaque |
+|---|---|---|---|
+| `int` | 0.83-1.5 / 0.97-1.5 | **3.2-5.7 / 0.84-5.1** | 3.2-4.5 / 0.95-4.2 |
+| Struct of one `int` | 0.75-1.05 / 0.67-0.98 | 2.8-5.5 / 1.7-5.0 | **2.6-4.1 / 1.7-3.6** |
+| `std::shared_ptr` | 0.69-1.09 / 0.79-1.7 | 3.1-5.6 / 1.7-5.1 | **2.8-4.9 / 1.6-4.0** |
+| Struct of two `int` | 0.93-1.6 / 1.2-2.7 | 1.02-1.5 / 1.09-2.7 | **0.97-1.6 / 1.2-2.7** |
+
+- Bold: in use. The ternary is compiled to a jump for all of these but the struct of two `int`.
+- Class keys do not take the mask: the struct of two `int` would be up to 13% slower than with the ternary, and `std::pair` gets a jump. With `before` opaque that struct is level with the ternary, within 7-9% either way.
+- An absent `int` key in a map of 4 entries is the one case below `std::lower_bound` by more than that: 0.84x, see "Open leads".
+- `std::string_view` and `std::string` do not use the selection step: 1.07-1.5x / 0.97-1.2x.
+- The cores matter. An earlier run in the same virtual machine, before it was limited to the P-cores, was presumably on the E-cores: `int` 2.2-3.9x / 1.2-3.8x with the mask, and the struct of two `int` up to 11% slower with `before` opaque than with the ternary. To see which cores a virtual machine runs on, measure the size of the L1 data cache: 48 KB on a P-core, 32 KB on an E-core.
+- Not timed: `std::pair`, `std::tuple`, and more than 10'000 entries.
+
+### Working on the searches
+
+- The code, in `flat_map.hpp`:
+  - `ComparesInRegisters`, `ThreeWaySearchWithoutJumps` and `ThreeWaySearchWithJumps` choose the search by the key, the argument and the comparator; `compares_quickly()` is the guess behind the last two.
+  - `position_of_key()` has the searches on `<=>`. It serves `find()`, `contains()`, `at()` and the insertion of a single key; also `count()`, `equal_range()` and `erase()` by a key of the container's own type.
+  - `lower_bound_index()` has the search for scalar keys, and `std::lower_bound` for all others. It serves `lower_bound()` for every key, and `position_of_key()` for the keys without a search on `<=>`.
+  - A debug build compares every result of a search on `<=>` with `lower_bound_index()`. So `lower_bound_index()` must not come to use that search for the same keys.
+- Compare variants in one binary: separate builds of the same loop differ by up to 1.1x. The experiments chose the variant by the type of the comparator, in a copy of the header:
+  - `template <int Variant> struct tagged_less : std::less<> {};` and a variable template `search_variant<Compare>`, 0 by default and specialized for `tagged_less`; `if constexpr` on it in `position_of_key()`. A variant is then a `flat_map<Key, Mapped, tagged_less<N>>`.
+  - A type derived from `std::less<>` is not a standard comparator for `flat_map`, so without a variant it gets `std::lower_bound`: `by_comparator` in the benchmark works that way.
+- The benchmark's "flat keys" cases compare the search in use with `std::lower_bound`, up to 10'000 entries. The experiments went up to 1'000'000, where some variants that won in small maps lost: add 100'000 and 1'000'000 to `elementCounts` and raise `maxElementCount` for such a run.
+- Measure a present and an absent key, small and large maps, MSVC and clang-cl on x86, GCC at `-O3` on x86-64, GCC and Clang at `-O3` on ARM64. Variants have won under one compiler and lost by 2-5x under another.
+- A variant is worth having when it is not slower than the search in use, beyond the noise, for any kind of key it would serve.
+- `tests/test-app/flat_map_tests.cpp` checks which search each kind of key gets, and `find()`, `contains()` and `lower_bound()` for every place in maps of various sizes up to 1000 entries.
+
 ### Open leads
 
-- GCC on x86: no listing read, nothing timed. On ARM64 its `std::lower_bound` jumps on every comparison, as MSVC's does.
-- MSVC 19.52 compiles the search without a jump to a shorter loop when the selection is an `if` statement or `first = before ? first + half : first`: a step takes 9 instructions in place of 15 for a struct of one `int`, 15 in place of 21 for one of two, 11 in place of 18 for `std::shared_ptr`. Not timed. MSVC 14.44 gains nothing.
-  - Idea: that form for MSVC. It needs an exception for `std::tuple`, which gets a jump on the order.
-- Struct keys larger than two pointers keep `std::lower_bound`. For the struct of eight `uint64_t` above, the search without a jump takes 0.50-0.94x its time for a present key and 0.28-0.51x for an absent one under MSVC, 0.91-1.03x and 0.73-1.05x under clang-cl; keys that differ in a later member only are not measured.
-  - Idea: the search without a jump for them too. Measure 24 to 64 bytes first, with the first and with a later member deciding: many equal members make a long comparison, which favors the jump.
-- Plain `int` keys do not gain from the search on the result of `<=>` (same experiment; a figure is the time of the search in use over its time):
-  - MSVC: 0.34-0.54x for a present key, 0.66-0.70x in one of many; for an absent key 1.1-2.1x up to 16 entries and 0.75-0.87x from 32. With the early exit: 0.46-0.85x for a present key.
-  - clang-cl: 0.96-1.25x for a present key, 1.04-2.0x for an absent one; with the early exit 0.44-0.95x for a present key.
-- MSVC: an absent `int` key in a map of 4 entries is found no faster than before (4.4-4.8 ns against 4.7-5.0), while 2 and 8 entries gain 1.8-2.7x. clang-cl gains there too (3.0 to 1.7 ns). The search on the result of `<=>`, which compares nothing after the search, takes 2.1 ns there under MSVC.
-  - Idea: tell a present key inside the search for scalars, as the search on `<=>` does. When the last step finds that `*first` is not before the key, one more `<` on `*first` is enough: no bounds check, and no second load of the key. Must stay `<` and not become `==`: they disagree on NaN.
-- `upper_bound()` and the search for the places of a few merged entries still use the standard algorithms, and so does `lower_bound()` for class keys.
-  - Idea: for scalar keys, the loop of `lower_bound_index()` with the condition `!(key < stored)` gives the upper bound, and the same loop can finish the search after the doubling steps of a merge.
-  - Idea: for class keys, `position_of_key()` already finds the lower bound. The debug assert that checks it needs `std::lower_bound` kept apart.
-- `std::array` keys of up to 16 bytes take the jumping loop as ranges, though the search without a jump and with the early exit was the fastest for `std::array<char, 16>` in the table above.
-  - Idea: that search for small arrays of scalars. It would be a third loop on `<=>`.
+Each is independent of the others. The figures are explained in the entries above.
+
+- **Absent `int` keys in maps of about 4 entries.** The one size where the search in use gains nothing under MSVC (4.4-4.8 ns against 4.7-5.0) and loses on ARM64 (0.76x with GCC, 0.83-0.92x with Clang) and with GCC on x86-64 (0.84x).
+  - The search on the result of `<=>` takes 2.1 ns there under MSVC. It compares nothing after the search, so the comparison in `matches_at()` is the suspect: not verified.
+  - Idea: tell a present key inside the search for scalars. When the last step finds that `*first` is not before the key, one more `<` on `*first` is enough: no bounds check, and no second load of the key. When it is before the key, so are all keys, and there is nothing to find.
+  - It must stay `<` and not become `==`: they disagree on NaN.
+- **A shorter loop for small classes under MSVC 19.52.** With an `if` statement in `advance_without_jump()`, a step takes 9 instructions in place of 15 for a struct of one `int`, 15 in place of 21 for one of two, 11 in place of 18 for `std::shared_ptr`. Not timed. MSVC 14.44 gains nothing.
+  - `std::pair` and `std::tuple` get a jump with that form and must keep the ternary.
+- **Structs larger than two pointers** keep `std::lower_bound`. For the struct of eight `uint64_t` above, the search without a jump takes 0.50-0.94x its time for a present key and 0.28-0.51x for an absent one under MSVC, 0.91-1.03x and 0.73-1.05x under clang-cl.
+  - Not measured: keys that differ in a later member only. Many equal members make a long comparison, which favors a jump.
+  - Next step: measure 24 to 64 bytes, with the first and with a later member deciding. If both gain, raise the limit in `compares_quickly()`.
+- **`lower_bound()` for class keys** still uses `std::lower_bound`, though `position_of_key()` finds the same place faster.
+  - `lower_bound_index()` must stay as it is for the debug check, see "Working on the searches": change the public `lower_bound()` functions of `flat_map` and `flat_set` instead.
+- **`upper_bound()`, and merges of a few entries,** use the standard algorithms (`upper_bound_index()`, `lower_bound_index_from()`).
+  - Idea for scalar keys: the loop of `lower_bound_index()` with the condition `!(key < stored)` gives the upper bound, and the same loop can finish the search after the doubling steps of a merge.
+  - No benchmark covers `upper_bound()` yet.
+- **`std::array` keys of up to 16 bytes** take the jumping loop, as all ranges do. The search without a jump and with the early exit was the fastest for `std::array<char, 16>`: 1.1-1.9x / 1.3-2.4x under MSVC against 1.03-1.5x / 1.00-1.2x for the loop in use.
+  - It would be a third loop on `<=>`, for arrays of scalars only. Decide first whether the gain is worth the code.
+- **`std::pair` keys under GCC on ARM64 at `-O3`** get a jump on the order. `std::tuple` and structs of two members do not. Not timed, but no step back: GCC's `std::lower_bound` jumps there too.
+  - The forms without that jump, a mask or `before` made opaque, take 10 instructions a step in place of 8 for numbers. They would need to be for such keys only.
+  - When it is solved, remove the entry from `KNOWN_JUMPS_OF_GCC_ON_ARM64` in `scripts/check_search_codegen.py`.
+- **Structs of one number and smart pointers under GCC on x86-64** would be up to 1.4x faster still with the mask, see "Lookups with GCC on x86-64".
+  - It needs a way to tell them from keys of two members: the mask makes the struct of two `int` up to 13% slower, and `std::pair` gets a jump.
+- **Hash maps with open addressing** are not in the comparison: `boost::unordered_flat_map` and `ankerl::unordered_dense` are both in `3rdparty`. They are the likelier alternative to `flat_map` than `std::unordered_map` where the order of the keys is not needed.

@@ -33,3 +33,8 @@ jobs:
     - name: Unix - build & test
       if: ${{ !startsWith(matrix.os, 'windows') }}
       run: ./scripts/run_tests.sh ${{ matrix.config }}
+
+    # Not on Windows: cl needs the environment of a Visual Studio command prompt
+    - name: Unix - check that flat_map searches don't jump on key comparisons
+      if: ${{ !startsWith(matrix.os, 'windows') && matrix.config == 'release' }}
+      run: python3 scripts/check_search_codegen.py clang++ ${{ startsWith(matrix.os, 'ubuntu') && 'g++' || '' }}
