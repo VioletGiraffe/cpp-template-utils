@@ -18,6 +18,7 @@ add_executable(${TARGET_NAME}
 	test-app/callback_caller_tests.cpp
 	test-app/flat_map_tests.cpp
 	test-app/flat_map_benchmarks.cpp
+	test-app/static_flat_map_tests.cpp
 	test-app/iterator_helpers_tests.cpp
 	test-app/memory_cast_tests.cpp
 	test-app/multiindex_tests.cpp

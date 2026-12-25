@@ -9,6 +9,7 @@ Algorithms, adapters, and containers for STL-compatible code.
 | `algorithms.hpp` | `ContainerAlgorithms::erase_if()` applies the remove/erase idiom to sequence containers. |
 | `chunked_deque.hpp` | `chunked_deque` holds elements in fixed-size blocks, each with an occupancy bitmask, so an erasure anywhere in the sequence clears a bit instead of relocating anything. Push and pop at both ends and insertion anywhere; references survive everything but an insertion between two adjacent slots of one block, which relocates some of its elements: into its nearest free slot, or into a new block. `operator[]` and `nth()`, which returns an iterator, are linear in the block count: uneven occupancy rules out index arithmetic. `for_each()` visits every element faster than iterators do. `reserve()` pre-allocates blocks and keeps them across a drain. Measurements: [performance.md](performance.md). |
 | `flat_map.hpp` | Vector-backed sorted `flat_map` and `flat_set` with heterogeneous lookup, forward and reverse random-access iteration, ordinary insertion/erasure, sorted-range merging, batched unsorted insertion, and whole-vector handover in and out. |
+| `static_flat_map.hpp` | `static_flat_map` and `static_flat_set`: read-only maps and sets built at compile time, with the lookups and iterators of the flat containers. |
 | `iterator_helpers.hpp` | `const_forward_iterator_wrapper` retains both an iterator and its parent container, so `endReached()` needs no second iterator. `isBound()` reports whether a container was supplied, not whether the iterator is still valid. Factories provide wrapped `cbegin`/`cend`. |
 | `multi_index.hpp` | `MultiIndexSet` owns values uniquely by one member and maintains a non-unique secondary-member index with exact and range lookup. |
 | `multimap_helpers.hpp` | `multimap_value_iterator` adapts a multimap iterator to expose only its mapped value while retaining access to the native iterator. |
@@ -22,6 +23,8 @@ Algorithms, adapters, and containers for STL-compatible code.
 `flat_map` stores keys and mapped values in separate vectors and exposes pair-like proxy iterators with `first`/`second` and `key()`/`value()` access. Map dereference returns its proxy by value: `auto entry` and `const auto& entry` work in range loops, but `auto& entry` does not. A `reference` converts to a `const_reference`, and an entry to a `std::pair` when its key and value can be copied. Keys remain immutable, so read-only standard algorithms and construction of ordinary pair containers, `std::map` included, work while algorithms that reorder entries are intentionally ill-formed. The `std::ranges` algorithms accept move-only keys and values too, unless they copy or move entries. The callables of these algorithms should take `const auto&` or `auto&&`: a `const_reference` parameter is rejected for any `flat_map`, because the algorithms require callables that also accept a `std::pair`. `erase_if(container, predicate)` compacts in one pass, so the predicate must not keep references to entries it has already seen; it is a container operation because that same immutability rules out the remove/erase idiom.
 
 Lookups with a standard comparator (`std::less`, `std::greater`, and their `std::ranges` forms) pick their search by the types of the key and the argument. Numbers, enumerations and pointers are searched without a jump on the comparison. For class keys, such as strings, a search for one key may compare with `<=>` in place of the comparator, when the key and the argument support it with a strong or weak ordering: `<=>` must then give the same order as the comparator, which a debug build asserts. If the key and the argument are both expected to compare quickly, that search has no jump on the result either. That is a guess from the type: a class of up to two pointers in size that is not a range, and is copied trivially, compares with `nullptr` and converts to `bool` as smart pointers do, or is a `std::pair` or `std::tuple` of such types. For a class it misjudges, such as `std::type_index`, which compares names, the search is slower than the comparator in large containers. Measurements: [performance.md](performance.md).
+
+`find_value()` of a map returns a pointer to the value, or null when there is no such key. `flat_map` does not have it for `bool` values, which `std::vector<bool>` stores without an address.
 
 `keys()` returns the backing key vector as a const reference, and `flat_map::values()` the mapped vector, indexed in lockstep with it and with iteration. Both are const: a write through a mutable handle would break the sort order, or desynchronize the map's two vectors.
 
@@ -59,6 +62,21 @@ An argument of another type than the key is handled by these rules:
 - **Braces** construct a key: `contains({ 1, 2 })` works for a key with two fields. With `std::string` keys, `contains({ "a", "b" })` takes the literals as the begin and end of one string, which is undefined behavior, as in `std::set`.
 
 Comparing two containers ignores `Compare`: `operator==` and `operator<=>` use the stored elements' own `==` and `<=>`, falling back to `<`, as `std::map` and `std::set` do. Each is absent when a stored type lacks the operator it needs, so a comparator-only key leaves the containers neither equality- nor three-way-comparable.
+
+### Compile-time tables
+
+`static_flat_map` and `static_flat_set` hold entries known at compile time, in a sorted `std::array`: no allocation and no work at startup. Lookups and iteration are those of the flat containers, and work in constant expressions too.
+
+```cpp
+constexpr auto kinds = make_static_flat_map<std::string_view, Kind>({ { "png", Kind::Image }, { "mp4", Kind::Video } });
+const Kind* kind = kinds.find_value(suffix); // null when there is no such key
+```
+
+- Entries can be listed in any order. A key listed twice does not compile.
+- They can only be constructed at compile time. The constructors take a `std::array`, for entries that a constant expression puts together.
+- Keys and values must work in constant expressions: `std::string_view` instead of `std::string`.
+- Nothing can be changed after construction: there is no `insert()`, `erase()`, batch or assignment. A move is a copy.
+- About 1000 entries is the most that Clang and MSVC sort within their default limits for a constant expression. `-fconstexpr-steps` and `/constexpr:steps` raise the limits.
 
 ## Set operations
 

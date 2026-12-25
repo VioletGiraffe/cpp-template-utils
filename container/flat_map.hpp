@@ -53,7 +53,7 @@ namespace FlatContainerInternal {
 
 	// The standard comparators convert a negative integer to a huge unsigned one when the other side is unsigned
 	template <typename Compare, typename Left, typename Right>
-	[[nodiscard]] bool ordered_before(const Compare& compare, const Left& left, const Right& right)
+	[[nodiscard]] constexpr bool ordered_before(const Compare& compare, const Left& left, const Right& right)
 	{
 		if constexpr (OneOf<Compare, std::less<>, std::ranges::less> && signedness_differs<Left, Right>())
 			return std::cmp_less(+left, +right);
@@ -129,8 +129,13 @@ namespace FlatContainerInternal {
 	// Run scripts/check_search_codegen.py after any change here or to the loops that call it. See "The selection step" in container/performance.md
 	// An if statement is not the same: MSVC 19.52 and GCC 14 compile it to a jump for std::pair and std::tuple keys
 	template <typename T>
-	FORCE_INLINE void advance_without_jump(const T*& pointer, std::size_t distance, bool condition)
+	FORCE_INLINE constexpr void advance_without_jump(const T*& pointer, std::size_t distance, bool condition)
 	{
+		if (std::is_constant_evaluated()) { // The empty statements below are not constant expressions
+			pointer += condition ? distance : 0;
+			return;
+		}
+
 	#if defined __clang__ && defined __aarch64__
 		// At -O3, Clang compiles the plain selection to a jump, in spite of the hint. The empty statement hides from it how next is computed
 		const T* next = pointer + distance;
@@ -152,7 +157,7 @@ namespace FlatContainerInternal {
 
 	// Less when the comparator puts the stored key first
 	template <typename Compare, typename Key, typename SearchedKey>
-	[[nodiscard]] FORCE_INLINE auto three_way_order(const Key& stored, const SearchedKey& searched)
+	[[nodiscard]] FORCE_INLINE constexpr auto three_way_order(const Key& stored, const SearchedKey& searched)
 	{
 		if constexpr (StandardLess<Compare, Key>)
 			return stored <=> searched;
@@ -249,32 +254,32 @@ namespace FlatContainerInternal {
 		const Key& first;
 		MappedReference second;
 
-		[[nodiscard]] const Key& key() const noexcept { return first; }
+		[[nodiscard]] constexpr const Key& key() const noexcept { return first; }
 		// By value for std::vector<bool>, whose reference is an object: a reference to second would dangle with the entry
-		[[nodiscard]] std::remove_const_t<MappedReference> value() const noexcept { return second; }
+		[[nodiscard]] constexpr std::remove_const_t<MappedReference> value() const noexcept { return second; }
 
-		operator std::pair<Key, Mapped>() const requires CopyableEntry<Key, Mapped, MappedReference> { return { first, second }; }
-		operator std::pair<const Key, Mapped>() const requires CopyableEntry<Key, Mapped, MappedReference> { return { first, second }; }
+		constexpr operator std::pair<Key, Mapped>() const requires CopyableEntry<Key, Mapped, MappedReference> { return { first, second }; }
+		constexpr operator std::pair<const Key, Mapped>() const requires CopyableEntry<Key, Mapped, MappedReference> { return { first, second }; }
 
 		// From a mutable entry to a read-only one
 		template <typename OtherMappedReference>
 			requires (!std::same_as<OtherMappedReference, MappedReference> && std::convertible_to<MappedReference, OtherMappedReference>)
-		operator flat_map_reference<Key, Mapped, OtherMappedReference>() const noexcept { return { first, second }; }
+		constexpr operator flat_map_reference<Key, Mapped, OtherMappedReference>() const noexcept { return { first, second }; }
 
 		template <typename OtherMappedReference>
-		[[nodiscard]] friend bool operator==(const flat_map_reference& left, const flat_map_reference<Key, Mapped, OtherMappedReference>& right)
+		[[nodiscard]] friend constexpr bool operator==(const flat_map_reference& left, const flat_map_reference<Key, Mapped, OtherMappedReference>& right)
 		{
 			return left.first == right.first && left.second == right.second;
 		}
 
 		template <typename OtherKey, typename OtherMapped>
-		[[nodiscard]] friend bool operator==(const flat_map_reference& left, const std::pair<OtherKey, OtherMapped>& right)
+		[[nodiscard]] friend constexpr bool operator==(const flat_map_reference& left, const std::pair<OtherKey, OtherMapped>& right)
 		{
 			return left.first == right.first && left.second == right.second;
 		}
 
 		template <typename OtherKey, typename OtherMapped>
-		[[nodiscard]] friend bool operator==(const std::pair<OtherKey, OtherMapped>& left, const flat_map_reference& right)
+		[[nodiscard]] friend constexpr bool operator==(const std::pair<OtherKey, OtherMapped>& left, const flat_map_reference& right)
 		{
 			return right == left;
 		}
@@ -308,13 +313,127 @@ namespace FlatContainerInternal {
 	class flat_map_arrow_proxy
 	{
 	public:
-		explicit flat_map_arrow_proxy(Reference reference): _reference(std::move(reference)) {}
+		constexpr explicit flat_map_arrow_proxy(Reference reference): _reference(std::move(reference)) {}
 
-		[[nodiscard]] Reference* operator->() noexcept { return &_reference; }
-		[[nodiscard]] const Reference* operator->() const noexcept { return &_reference; }
+		[[nodiscard]] constexpr Reference* operator->() noexcept { return &_reference; }
+		[[nodiscard]] constexpr const Reference* operator->() const noexcept { return &_reference; }
 
 	private:
 		Reference _reference;
+	};
+
+	// The iterators of flat_map and static_flat_map. Map must befriend this struct. Storage is the map's: Map is incomplete when an iterator class is instantiated
+	// Members of a struct: argument-dependent lookup on a class template of the namespace would reach the functions in the namespace of the key
+	template <typename Map, typename Storage>
+	struct flat_map_iterators
+	{
+		template <bool IsConst>
+		class basic_iterator
+		{
+		private:
+			using Key = typename Storage::key_type;
+			using Mapped = typename Storage::mapped_type;
+			using container_type = std::conditional_t<IsConst, const Map, Map>;
+			using mapped_reference = std::conditional_t<IsConst, typename Storage::const_mapped_reference, typename Storage::mapped_reference>;
+			using size_type = typename Storage::size_type;
+
+		public:
+			using iterator_category = std::random_access_iterator_tag;
+			using iterator_concept = std::random_access_iterator_tag;
+			using value_type = std::pair<Key, Mapped>;
+			using difference_type = typename Storage::difference_type;
+			// The const matters for std::vector<bool>, whose const_reference can be a plain bool: a write to it would be lost
+			using reference = flat_map_reference<Key, Mapped, std::conditional_t<IsConst, const mapped_reference, mapped_reference>>;
+			using pointer = flat_map_arrow_proxy<reference>;
+
+			constexpr basic_iterator() noexcept = default;
+
+			template <bool OtherConst> requires (IsConst && !OtherConst)
+			constexpr basic_iterator(const basic_iterator<OtherConst>& other) noexcept: _container(other._container), _index(other._index) {}
+
+			[[nodiscard]] constexpr reference operator*() const
+			{
+				assert_dereferenceable();
+				return { _container->_keys[_index], _container->_values[_index] };
+			}
+
+			[[nodiscard]] constexpr pointer operator->() const { return pointer(**this); }
+			[[nodiscard]] constexpr reference operator[](difference_type offset) const { return *(*this + offset); }
+
+			[[nodiscard]] constexpr const Key& key() const
+			{
+				assert_dereferenceable();
+				return _container->_keys[_index];
+			}
+
+			[[nodiscard]] constexpr mapped_reference value() const
+			{
+				assert_dereferenceable();
+				return _container->_values[_index];
+			}
+
+			constexpr basic_iterator& operator++() noexcept { ++_index; return *this; }
+			constexpr basic_iterator operator++(int) noexcept { const auto old = *this; ++*this; return old; }
+			constexpr basic_iterator& operator--() noexcept { --_index; return *this; }
+			constexpr basic_iterator operator--(int) noexcept { const auto old = *this; --*this; return old; }
+			constexpr basic_iterator& operator+=(difference_type offset) noexcept { _index = static_cast<size_type>(static_cast<difference_type>(_index) + offset); return *this; }
+			constexpr basic_iterator& operator-=(difference_type offset) noexcept { return *this += -offset; }
+
+			[[nodiscard]] friend constexpr basic_iterator operator+(basic_iterator iterator, difference_type offset) noexcept { iterator += offset; return iterator; }
+			[[nodiscard]] friend constexpr basic_iterator operator+(difference_type offset, basic_iterator iterator) noexcept { iterator += offset; return iterator; }
+			[[nodiscard]] friend constexpr basic_iterator operator-(basic_iterator iterator, difference_type offset) noexcept { iterator -= offset; return iterator; }
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr difference_type operator-(const basic_iterator<OtherConst>& other) const noexcept
+			{
+				assert(_container == other._container);
+				return static_cast<difference_type>(_index) - static_cast<difference_type>(other._index);
+			}
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr bool operator==(const basic_iterator<OtherConst>& other) const noexcept
+			{
+				assert(_container == other._container);
+				return _index == other._index;
+			}
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr bool operator!=(const basic_iterator<OtherConst>& other) const noexcept { return !(*this == other); }
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr bool operator<(const basic_iterator<OtherConst>& other) const noexcept
+			{
+				assert(_container == other._container);
+				return _index < other._index;
+			}
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr bool operator>(const basic_iterator<OtherConst>& other) const noexcept { return other < *this; }
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr bool operator<=(const basic_iterator<OtherConst>& other) const noexcept { return !(other < *this); }
+
+			template <bool OtherConst>
+			[[nodiscard]] constexpr bool operator>=(const basic_iterator<OtherConst>& other) const noexcept { return !(*this < other); }
+
+		private:
+			friend Map;
+			template <bool> friend class basic_iterator;
+
+			// A template, so that a literal 0 is not taken for a pointer: in erase({ 0, 1 }), the braces are a key
+			template <std::convertible_to<container_type*> Container>
+			constexpr basic_iterator(Container container, size_type index) noexcept: _container(container), _index(index) {}
+
+			constexpr void assert_dereferenceable() const
+			{
+				assert(_container != nullptr);
+				assert(!_container->batch_open());
+				assert(_index < _container->size());
+			}
+
+			container_type* _container = nullptr;
+			size_type _index = 0;
+		};
 	};
 
 	// A new entry for a merge: the one at incoming_index of the incoming entries, to go in front of the existing one at position
@@ -438,7 +557,10 @@ namespace FlatContainerInternal {
 	template <typename Key, typename Mapped>
 	struct key_value_storage
 	{
+		using key_type = Key;
 		using mapped_type = Mapped;
+		using mapped_reference = typename std::vector<Mapped>::reference;
+		using const_mapped_reference = typename std::vector<Mapped>::const_reference;
 		using size_type = typename std::vector<Key>::size_type;
 		using difference_type = typename std::vector<Key>::difference_type;
 
@@ -546,10 +668,10 @@ namespace FlatContainerInternal {
 		using size_type = typename std::vector<Key>::size_type;
 		using difference_type = typename std::vector<Key>::difference_type;
 
-		[[nodiscard]] bool empty() const noexcept { return _keys.empty(); }
-		[[nodiscard]] size_type size() const noexcept { return _keys.size(); }
-		[[nodiscard]] bool batch_open() const noexcept { return _batch_start != no_batch; }
-		[[nodiscard]] const Compare& key_comp() const noexcept { return _compare; }
+		[[nodiscard]] constexpr bool empty() const noexcept { return _keys.empty(); }
+		[[nodiscard]] constexpr size_type size() const noexcept { return _keys.size(); }
+		[[nodiscard]] constexpr bool batch_open() const noexcept { return _batch_start != no_batch; }
+		[[nodiscard]] constexpr const Compare& key_comp() const noexcept { return _compare; }
 
 		// Ends an open batch as well
 		void clear() noexcept
@@ -568,10 +690,10 @@ namespace FlatContainerInternal {
 
 		// Braces construct a Key: with std::string keys, contains({ "a", "b" }) takes the literals as the begin and end of one string, as in std::set
 		template <typename Query = Key>
-		[[nodiscard]] bool contains(const Query& key) const { return find_index(key) != size(); }
+		[[nodiscard]] constexpr bool contains(const Query& key) const { return find_index(key) != size(); }
 
 		template <typename Query = Key>
-		[[nodiscard]] size_type count(const Query& key) const
+		[[nodiscard]] constexpr size_type count(const Query& key) const
 		{
 			const auto [first, last] = equal_range_indices(key);
 			return last - first;
@@ -647,7 +769,7 @@ namespace FlatContainerInternal {
 
 		explicit flat_container_base(Compare compare): _compare(std::move(compare)) {}
 
-		flat_container_base(Storage storage, Compare compare): Storage(std::move(storage)), _compare(std::move(compare)) { assert(this->vectors_in_step()); }
+		constexpr flat_container_base(Storage storage, Compare compare): Storage(std::move(storage)), _compare(std::move(compare)) { assert(this->vectors_in_step()); }
 
 		// An open batch survives: _batch_start travels with the entries it indexes into
 		void swap_with(flat_container_base& other) noexcept(std::is_nothrow_swappable_v<Compare>)
@@ -670,7 +792,7 @@ namespace FlatContainerInternal {
 			merge_sorted(std::move(incoming));
 		}
 
-		void assert_not_batching() const { assert(!batch_open()); }
+		constexpr void assert_not_batching() const { assert(!batch_open()); }
 
 		// For an operation that moves existing entries: a throw from it would leave them unsorted or half moved
 		// Not for a loop: variables captured by reference would stay in memory instead of registers
@@ -721,7 +843,7 @@ namespace FlatContainerInternal {
 		using search_type = FlatContainerInternal::search_type<Key, Compare, Query>;
 
 		template <typename Query>
-		[[nodiscard]] size_type lower_bound_index(const Query& query) const
+		[[nodiscard]] constexpr size_type lower_bound_index(const Query& query) const
 		{
 			assert_not_batching();
 			const search_type<Query>& key = query;
@@ -748,7 +870,7 @@ namespace FlatContainerInternal {
 		}
 
 		template <typename Query>
-		[[nodiscard]] size_type upper_bound_index(const Query& query) const
+		[[nodiscard]] constexpr size_type upper_bound_index(const Query& query) const
 		{
 			assert_not_batching();
 			const search_type<Query>& key = query;
@@ -758,7 +880,7 @@ namespace FlatContainerInternal {
 
 		// Requires index to be at or after the key's lower bound, so only one direction is left to compare
 		template <typename SearchedKey>
-		[[nodiscard]] bool matches_at(size_type index, const SearchedKey& key) const
+		[[nodiscard]] constexpr bool matches_at(size_type index, const SearchedKey& key) const
 		{
 			return index < size() && !FlatContainerInternal::ordered_before(_compare, key, _keys[index]);
 		}
@@ -771,7 +893,7 @@ namespace FlatContainerInternal {
 
 		// For a query that matches several adjacent keys, the first of them
 		template <typename Query>
-		[[nodiscard]] key_position position_of_key(const Query& query) const
+		[[nodiscard]] constexpr key_position position_of_key(const Query& query) const
 		{
 			const search_type<Query>& key = query;
 			if constexpr (FlatContainerInternal::ThreeWaySearchWithoutJumps<Key, Compare, search_type<Query>>) {
@@ -838,14 +960,14 @@ namespace FlatContainerInternal {
 
 		// For a position found with <=>, which must give the comparator's order
 		template <typename SearchedKey>
-		[[nodiscard]] FORCE_INLINE key_position checked_against_comparator(key_position position, [[maybe_unused]] const SearchedKey& key) const
+		[[nodiscard]] FORCE_INLINE constexpr key_position checked_against_comparator(key_position position, [[maybe_unused]] const SearchedKey& key) const
 		{
 			assert(position.index == lower_bound_index(key) && position.found == matches_at(position.index, key));
 			return position;
 		}
 
 		template <typename Query>
-		[[nodiscard]] size_type find_index(const Query& query) const
+		[[nodiscard]] constexpr size_type find_index(const Query& query) const
 		{
 			const auto [index, found] = position_of_key(query);
 			return found ? index : size();
@@ -854,7 +976,7 @@ namespace FlatContainerInternal {
 		// A transparent comparator can match one query to several adjacent keys
 		// Linear in the number of matches: there is usually at most one, and a second binary search would cost more
 		template <typename Query>
-		[[nodiscard]] std::pair<size_type, size_type> equal_range_indices(const Query& query) const
+		[[nodiscard]] constexpr std::pair<size_type, size_type> equal_range_indices(const Query& query) const
 		{
 			const search_type<Query>& key = query;
 			if constexpr (std::same_as<search_type<Query>, Key>) {
@@ -1206,7 +1328,10 @@ inline constexpr sorted_unique_t sorted_unique{};
 template <typename Key, typename Mapped, typename Compare = std::less<>>
 class flat_map : public FlatContainerInternal::flat_container_base<Key, Compare, FlatContainerInternal::key_value_storage<Key, Mapped>>
 {
-	using base = FlatContainerInternal::flat_container_base<Key, Compare, FlatContainerInternal::key_value_storage<Key, Mapped>>;
+	using storage = FlatContainerInternal::key_value_storage<Key, Mapped>;
+	using base = FlatContainerInternal::flat_container_base<Key, Compare, storage>;
+	using iterators = FlatContainerInternal::flat_map_iterators<flat_map, storage>;
+	friend iterators;
 
 	static_assert(!std::is_same_v<Key, bool>, "flat_map: bool keys are not supported, std::vector<bool> stores no bool that a key reference could refer to");
 
@@ -1217,118 +1342,10 @@ public:
 	using key_compare = Compare;
 	using size_type = typename base::size_type;
 	using difference_type = typename base::difference_type;
-	using mapped_reference = typename std::vector<Mapped>::reference;
-	using const_mapped_reference = typename std::vector<Mapped>::const_reference;
-
-private:
-	template <bool IsConst>
-	class basic_iterator
-	{
-	private:
-		using container_type = std::conditional_t<IsConst, const flat_map, flat_map>;
-		using mapped_reference = std::conditional_t<IsConst, typename std::vector<Mapped>::const_reference, typename std::vector<Mapped>::reference>;
-
-	public:
-		using iterator_category = std::random_access_iterator_tag;
-		using iterator_concept = std::random_access_iterator_tag;
-		using value_type = typename flat_map::value_type;
-		using difference_type = typename flat_map::difference_type;
-		// The const matters for std::vector<bool>, whose const_reference can be a plain bool: a write to it would be lost
-		using reference = FlatContainerInternal::flat_map_reference<Key, Mapped, std::conditional_t<IsConst, const mapped_reference, mapped_reference>>;
-		using pointer = FlatContainerInternal::flat_map_arrow_proxy<reference>;
-
-		basic_iterator() noexcept = default;
-
-		template <bool OtherConst> requires (IsConst && !OtherConst)
-		basic_iterator(const basic_iterator<OtherConst>& other) noexcept: _container(other._container), _index(other._index) {}
-
-		[[nodiscard]] reference operator*() const
-		{
-			assert_dereferenceable();
-			return { _container->_keys[_index], _container->_values[_index] };
-		}
-
-		[[nodiscard]] pointer operator->() const { return pointer(**this); }
-		[[nodiscard]] reference operator[](difference_type offset) const { return *(*this + offset); }
-
-		[[nodiscard]] const Key& key() const
-		{
-			assert_dereferenceable();
-			return _container->_keys[_index];
-		}
-
-		[[nodiscard]] mapped_reference value() const
-		{
-			assert_dereferenceable();
-			return _container->_values[_index];
-		}
-
-		basic_iterator& operator++() noexcept { ++_index; return *this; }
-		basic_iterator operator++(int) noexcept { const auto old = *this; ++*this; return old; }
-		basic_iterator& operator--() noexcept { --_index; return *this; }
-		basic_iterator operator--(int) noexcept { const auto old = *this; --*this; return old; }
-		basic_iterator& operator+=(difference_type offset) noexcept { _index = static_cast<size_type>(static_cast<difference_type>(_index) + offset); return *this; }
-		basic_iterator& operator-=(difference_type offset) noexcept { return *this += -offset; }
-
-		[[nodiscard]] friend basic_iterator operator+(basic_iterator iterator, difference_type offset) noexcept { iterator += offset; return iterator; }
-		[[nodiscard]] friend basic_iterator operator+(difference_type offset, basic_iterator iterator) noexcept { iterator += offset; return iterator; }
-		[[nodiscard]] friend basic_iterator operator-(basic_iterator iterator, difference_type offset) noexcept { iterator -= offset; return iterator; }
-
-		template <bool OtherConst>
-		[[nodiscard]] difference_type operator-(const basic_iterator<OtherConst>& other) const noexcept
-		{
-			assert(_container == other._container);
-			return static_cast<difference_type>(_index) - static_cast<difference_type>(other._index);
-		}
-
-		template <bool OtherConst>
-		[[nodiscard]] bool operator==(const basic_iterator<OtherConst>& other) const noexcept
-		{
-			assert(_container == other._container);
-			return _index == other._index;
-		}
-
-		template <bool OtherConst>
-		[[nodiscard]] bool operator!=(const basic_iterator<OtherConst>& other) const noexcept { return !(*this == other); }
-
-		template <bool OtherConst>
-		[[nodiscard]] bool operator<(const basic_iterator<OtherConst>& other) const noexcept
-		{
-			assert(_container == other._container);
-			return _index < other._index;
-		}
-
-		template <bool OtherConst>
-		[[nodiscard]] bool operator>(const basic_iterator<OtherConst>& other) const noexcept { return other < *this; }
-
-		template <bool OtherConst>
-		[[nodiscard]] bool operator<=(const basic_iterator<OtherConst>& other) const noexcept { return !(other < *this); }
-
-		template <bool OtherConst>
-		[[nodiscard]] bool operator>=(const basic_iterator<OtherConst>& other) const noexcept { return !(*this < other); }
-
-	private:
-		friend class flat_map;
-		template <bool> friend class basic_iterator;
-
-		// A template, so that a literal 0 is not taken for a pointer: in erase({ 0, 1 }), the braces are a key
-		template <std::convertible_to<container_type*> Container>
-		basic_iterator(Container container, size_type index) noexcept: _container(container), _index(index) {}
-
-		void assert_dereferenceable() const
-		{
-			assert(_container != nullptr);
-			assert(!_container->batch_open());
-			assert(_index < _container->size());
-		}
-
-		container_type* _container = nullptr;
-		size_type _index = 0;
-	};
-
-public:
-	using iterator = basic_iterator<false>;
-	using const_iterator = basic_iterator<true>;
+	using mapped_reference = typename storage::mapped_reference;
+	using const_mapped_reference = typename storage::const_mapped_reference;
+	using iterator = typename iterators::template basic_iterator<false>;
+	using const_iterator = typename iterators::template basic_iterator<true>;
 	using reverse_iterator = std::reverse_iterator<iterator>;
 	using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 	using reference = typename iterator::reference;
@@ -1477,6 +1494,21 @@ public:
 	{
 		const auto index = find_index(key);
 		return const_iterator(this, index);
+	}
+
+	// Null when there is no such key. Not for bool values: std::vector<bool> stores no bool to point to
+	template <typename Query = Key>
+	[[nodiscard]] Mapped* find_value(const Query& key) requires (!std::same_as<Mapped, bool>)
+	{
+		const auto [index, found] = position_of_key(key);
+		return found ? _values.data() + index : nullptr;
+	}
+
+	template <typename Query = Key>
+	[[nodiscard]] const Mapped* find_value(const Query& key) const requires (!std::same_as<Mapped, bool>)
+	{
+		const auto [index, found] = position_of_key(key);
+		return found ? _values.data() + index : nullptr;
 	}
 
 	template <typename Query = Key>

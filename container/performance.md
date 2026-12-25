@@ -410,7 +410,7 @@ GCC 14.2 at `-O3` in a virtual machine with Ubuntu 24.04 on an i5-12600KF, limit
 
 - The code, in `flat_map.hpp`:
   - `ComparesInRegisters`, `ThreeWaySearchWithoutJumps` and `ThreeWaySearchWithJumps` choose the search by the key, the argument and the comparator; `compares_quickly()` is the guess behind the last two.
-  - `position_of_key()` has the searches on `<=>`. It serves `find()`, `contains()`, `at()` and the insertion of a single key; also `count()`, `equal_range()` and `erase()` by a key of the container's own type.
+  - `position_of_key()` has the searches on `<=>`. It serves `find()`, `find_value()`, `contains()`, `at()` and the insertion of a single key; also `count()`, `equal_range()` and `erase()` by a key of the container's own type.
   - `lower_bound_index()` has the search for scalar keys, and `std::lower_bound` for all others. It serves `lower_bound()` for every key, and `position_of_key()` for the keys without a search on `<=>`.
   - A debug build compares every result of a search on `<=>` with `lower_bound_index()`. So `lower_bound_index()` must not come to use that search for the same keys.
 - Compare variants in one binary: separate builds of the same loop differ by up to 1.1x. The experiments chose the variant by the type of the comparator, in a copy of the header:

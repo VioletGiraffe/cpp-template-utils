@@ -844,6 +844,26 @@ TEST_CASE("flat_map lookup and erasure cover boundaries", "[flat-map]")
 	CHECK(map.size() == 1);
 }
 
+template <typename Map>
+concept has_find_value = requires(Map& map) { map.find_value(1); };
+
+TEST_CASE("flat_map::find_value() points to the value of a key", "[flat-map]")
+{
+	flat_map<std::string, int> map{ { "one", 1 }, { "two", 2 }, { "three", 3 } };
+	const auto& read_only = map;
+	static_assert(std::same_as<decltype(map.find_value("one")), int*> && std::same_as<decltype(read_only.find_value("one")), const int*>);
+
+	REQUIRE(map.find_value("two") != nullptr);
+	*map.find_value("two") = 22;
+	CHECK(map.at("two") == 22);
+	CHECK(read_only.find_value(std::string_view("two")) == &map.at("two"));
+	CHECK(map.find_value("four") == nullptr);
+	CHECK(read_only.find_value("") == nullptr);
+	CHECK(flat_map<int, int>{}.find_value(1) == nullptr);
+
+	static_assert(has_find_value<flat_map<int, int>> && !has_find_value<flat_map<int, bool>>);
+}
+
 TEST_CASE("flat_map iterator interoperates across constness and standard copying", "[flat-map]")
 {
 	flat_map<int, int> map{ { 1, 10 }, { 2, 20 }, { 3, 30 } };
@@ -3505,8 +3525,13 @@ namespace functions_named_as_in_flat_map {
 	bool sorted_and_unique(const std::vector<Key>&, const Compare&) = delete;
 	template <typename Entry, typename Member, typename T>
 	void forward_member(T&&) = delete;
+	template <typename T>
+	void found_by_argument(const T&);
 
 }
+
+template <typename T>
+concept lookup_reaches_key_namespace = requires(const T& argument) { found_by_argument(argument); };
 
 TEST_CASE("flat containers never call functions from the namespace of the key", "[flat-map][flat-set]")
 {
@@ -3523,6 +3548,10 @@ TEST_CASE("flat containers never call functions from the namespace of the key", 
 	flat_map<key, int, functions_named_as_in_flat_map::less> map(entries.begin(), entries.end());
 	map.insert_sorted(entries.begin(), entries.begin() + 1);
 	CHECK(map.size() == 2);
+
+	// Or an operator there could replace those of the iterators
+	static_assert(lookup_reaches_key_namespace<key>);
+	static_assert(!lookup_reaches_key_namespace<decltype(map)::iterator> && !lookup_reaches_key_namespace<decltype(map)::const_iterator>);
 }
 
 TEST_CASE("erase_if() takes a predicate that can't be copied or moved", "[flat-map][flat-set]")

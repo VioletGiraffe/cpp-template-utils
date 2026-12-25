@@ -60,6 +60,7 @@ SOURCES += \
 	callback_caller_tests.cpp \
 	flat_map_tests.cpp \
 	flat_map_benchmarks.cpp \
+	static_flat_map_tests.cpp \
 	iterator_helpers_tests.cpp \
 	memory_cast_tests.cpp \
 	multiindex_tests.cpp \
