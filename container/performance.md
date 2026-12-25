@@ -252,11 +252,11 @@ Against a vector of pairs in no order, searched from the front:
 
 - **Search without a jump on the comparison, for scalar keys** (2026-12): numbers, enumerations and pointers under a standard comparator
   - Slow: `std::lower_bound` under MSVC jumps on the result of every key comparison. clang-cl compiles it to conditional moves, with a number of steps that depends on the key: its `int` lookup was 1.8-5.4x faster than MSVC's.
-  - Fix: `first += before ? half : 0`, with a number of steps that depends on the size alone. Every compiler and target must compile the selection to a conditional move.
+  - Fix: `first += before ? half : 0`, with a number of steps that depends on the size alone. Every compiler and target must compile the selection to a conditional move: see "The selection step".
   - Measured in an experiment outside the repository: `find()` picked its search by the comparator type, so every variant ran in one binary. The lookup cases with 2 to 1'000'000 entries, MSVC 19.52 and clang-cl 22.1.3, two interleaved passes, the faster one.
   - MSVC: 2.3-5.4x faster for a present key, 1.8-4.7x for an absent one from 8 entries, 1.3-2.6x in one of many.
   - clang-cl compiles the ternary, and a mask in its place, back to a jump: 0.21-0.56x. With `UNPREDICTABLE` on the condition it keeps the conditional move: 1.1-2.3x faster.
-  - ARM64: GCC 14 compiles the ternary to a conditional select, with or without the hint, and so does Clang 22 at `-O2`. At `-O3` Clang turns it back into a jump, see "Lookups on ARM64". GCC's `std::lower_bound` jumps on every comparison there too.
+  - ARM64: GCC's `std::lower_bound` jumps on every comparison there too, Clang's does not. See "Lookups on ARM64".
   - Cost: a lookup in one of many maps of one entry, 0.76-0.79x: the value's address waits for the key. Judged not to matter; the benchmark has no such size.
   - Not for strings: 0.87-1.03x up to 1000 entries under MSVC, 0.70-0.84x above, 0.63-0.69x in one of many. With a jump the CPU starts on a guessed next key before the comparison ends; with a conditional move the next key's address waits for the whole comparison. Under clang-cl the same source runs either way, by the hint: for strings the conditional move is up to 1.5x slower.
   - Rejected: a mask in place of the ternary. MSVC: 5-15% slower from 8 entries.
@@ -314,7 +314,6 @@ Against a vector of pairs in no order, searched from the front:
   - The jumping loop makes the struct of one `int` 2-5x slower under clang-cl, which compiles `std::lower_bound` for it to conditional moves. A repeat of the run gave the same figures within 10%.
   - `std::string_view` gains only from the jumping loop; the searches without a jump lose up to 1.4x on large maps.
   - `std::array<char, 16>` gains most from the early exit without a jump. The jumping loop, which it takes as a range, is at 0.96x or above.
-  - ARM64: GCC 14 compiles the search without a jump to a conditional select for the structs, `std::shared_ptr` and `std::tuple<int, int>`. Clang 22 does so for all of them at `-O2`, and at `-O3` for the keys with two members only.
   - Listings: the jumping loop is one compare and a jump on its result per step for the struct of one `int`, under both compilers. MSVC computes that struct's `<` from the result of its defaulted `<=>`, with a jump on equality in every step.
   - What decides between a jump and no jump is the length of one comparison, not whether it follows a pointer. Measured the same way, `int` values, 4 to 1'000'000 entries. A figure is the time of the jumping loop over that of the search without a jump, for a present key / an absent one:
 
@@ -339,28 +338,49 @@ Against a vector of pairs in no order, searched from the front:
   - The type does not show how long a comparison takes. Rejected: no jump for every small key that is not a range, for the sake of the handle above.
   - Misjudged: a small owner of a number, such as a file descriptor, takes the jumping loop. A small class that is copied trivially and compares text, such as `std::type_index`, takes the search without a jump: at 1'000'000 entries that was up to 1.3x slower than `std::lower_bound` for `std::string_view`, and 1.6x for the handle above, which follows one more pointer.
 
+### The selection step
+
+`advance_without_jump()` moves the search to its next position. Each compiler decides for itself between a jump and a conditional move, by the form of the source, the type of the key, the target and the optimization level; `UNPREDICTABLE` is a hint and no guarantee. Listings, 2026-12, for `int`, `double`, `float`, `unsigned char` and a 16-byte struct compared by its pointer; MSVC with the key types of the list below, in the header itself:
+
+| Form | GCC 14, ARM64 | Clang 22, ARM64 Linux, `-O3` | Clang 22, x86-64 | MSVC 19.52 |
+|---|---|---|---|---|
+| `first += before ? half : 0`, no hint | no jump | jump | jump | no jump |
+| The same with the hint, in use but for Clang on ARM64 | no jump | jump | no jump | no jump |
+| `first = before ? first + half : first`, hint | no jump | jump | no jump | jump for `std::tuple` |
+| `if (before) first += half`, hint | no jump | jump for `float` and `double` | no jump | jump for `std::tuple` |
+| `half * before`, a mask, or an array of both positions | no jump | jump | jump | mask only: 5-15% slower |
+| `half` made opaque with an empty `asm`, then selected | jump for `float` and `double` | jump for `float` and `double` | no jump | |
+| The mask made opaque | no jump | no jump, 2 instructions longer | no jump, longer | |
+| The next position made opaque, then selected: in use for Clang on ARM64 | no jump | no jump | no jump | |
+
+- Clang for ARM64 has no jump at `-O2` for any form, and none at `-O3` when it targets an Apple M1. Apple's own compiler is not checked.
+- `unsigned char` keys have no jump in any form on ARM64.
+- Check a change in the listings of every compiler, at `-O2` and at `-O3`, for whole numbers, floating point, a struct of one member and of two, a smart pointer and `std::tuple`. CMake's Release is `-O3` for GCC and Clang.
+- Check and time the header itself. A copy of the loop in an experiment got a jump where the header had none, under the same compiler and options.
+
 ### Lookups on ARM64
 
 Raspberry Pi 4 (Cortex-A72, 1.8 GHz), GCC 14.2 and Clang 22.1.8, 2026-12. `find()` against a comparator that keeps `std::lower_bound`, `int` values, 4 to 100'000 entries, pinned to one core, two interleaved passes, the fastest of 15 samples in each. A figure is the time before over the time now, for a present key / an absent one:
 
 | Key | GCC `-O3` | Clang `-O3` | Clang `-O2` |
 |---|---|---|---|
-| `int` | 1.15-2.5 / 0.76-2.2 | **0.53-0.96 / 0.56-1.01** | 1.06-1.8 / 1.07-1.3 |
-| Struct of one `int` | 1.2-2.9 / 1.3-2.4 | **0.56-0.94 / 0.58-0.98** | 1.06-1.8 / 1.04-1.9 |
-| Struct of two `int` | 1.1-2.0 / 1.2-2.4 | 1.01-1.9 / 1.04-2.0 | 0.95-1.1 / 0.95-2.1 |
-| `std::shared_ptr` | 1.3-3.1 / 1.3-2.5 | **0.59-0.95 / 0.70-1.4** | 1.1-1.9 / 1.2-2.1 |
-| `std::string_view` | 1.1-1.4 / 1.01-1.1 | 1.1-1.4 / 1.01-1.1 | 1.1-1.8 / 1.00-1.3 |
-| `std::string` | 1.09-1.5 / 0.99-1.1 | 1.1-1.5 / 1.02-1.1 | 1.1-1.8 / 1.01-1.4 |
+| `int` | 1.15-2.5 / 0.76-2.2 | 1.15-2.2 / 0.92-1.6 | 1.04-1.5 / 0.83-1.5 |
+| Struct of one `int` | 1.2-2.9 / 1.3-2.4 | 1.2-2.3 / 1.2-2.4 | 1.1-2.1 / 1.01-1.6 |
+| Struct of two `int` | 1.1-2.0 / 1.2-2.4 | 1.02-2.0 / 1.08-2.1 | 1.03-1.1 / 1.03-2.3 |
+| `std::shared_ptr` | 1.3-3.1 / 1.3-2.5 | 1.2-2.3 / 1.3-1.9 | 1.2-2.1 / 1.2-2.2 |
+| `std::string_view` | 1.1-1.4 / 1.01-1.1 | 1.1-1.4 / 1.02-1.2 | 1.1-1.7 / 1.00-1.4 |
+| `std::string` | 1.09-1.5 / 0.99-1.1 | 1.1-1.4 / 1.02-1.1 | 1.1-1.8 / 1.01-1.4 |
 
-- Clang compiles `std::lower_bound` for the first two keys and `std::shared_ptr` to conditional selects at both levels. The search without a jump becomes a jump at `-O3`: 1.2-2.5x the time of the same search at `-O2`.
-- GCC, an absent `int` key in a map of 4 entries: 0.76x, the size at which MSVC gains nothing either.
+- **Clang at `-O3` needs a selection of its own.** The ternary used elsewhere became a jump there, and the search was slower than `std::lower_bound`, which Clang compiles to conditional selects: 0.53-0.95x for a present key and 0.56-1.4x for an absent one, for `int`, the struct of one `int` and `std::shared_ptr`.
+  - With the next position made opaque, see "The selection step": 1.2-3.1x faster than the ternary for a present key of these types, 0.92-2.9x for an absent one, 1.00-1.2x for the struct of two `int`. Timed interleaved with the ternary.
+- An absent `int` key in a map of 4 entries: 0.76x with GCC, 0.83-0.92x with Clang. MSVC gains nothing at that size either, see "Open leads".
 - The jumping loop is compiled to conditional selects by Clang, with `[[likely]]` in place. That costs nothing here: a jump forced with an empty `asm` statement was 0-5% slower at every size, and the first-and-last loop took the same time within 3%.
 
 ### Open leads
 
 - GCC on x86: no listing read, nothing timed. On ARM64 its `std::lower_bound` jumps on every comparison, as MSVC's does.
-- **Clang on ARM64 at `-O3`: the search without a jump is compiled to a jump, and is up to 1.9x slower than `std::lower_bound`** for scalars, structs of one number and smart pointers, see "Lookups on ARM64". `UNPREDICTABLE` does not prevent it. Apple's compiler is not checked.
-  - Idea: another form of the selection that Clang keeps at `-O3`. It must be checked in the listings of every compiler and target, x86 included: Clang on x86 compiles a mask to a jump.
+- MSVC 19.52 compiles the search without a jump to a shorter loop when the selection is an `if` statement or `first = before ? first + half : first`: a step takes 9 instructions in place of 15 for a struct of one `int`, 15 in place of 21 for one of two, 11 in place of 18 for `std::shared_ptr`. Not timed. MSVC 14.44 gains nothing.
+  - Idea: that form for MSVC. It needs an exception for `std::tuple`, which gets a jump on the order.
 - Struct keys larger than two pointers keep `std::lower_bound`. For the struct of eight `uint64_t` above, the search without a jump takes 0.50-0.94x its time for a present key and 0.28-0.51x for an absent one under MSVC, 0.91-1.03x and 0.73-1.05x under clang-cl; keys that differ in a later member only are not measured.
   - Idea: the search without a jump for them too. Measure 24 to 64 bytes first, with the first and with a later member deciding: many equal members make a long comparison, which favors the jump.
 - Plain `int` keys do not gain from the search on the result of `<=>` (same experiment; a figure is the time of the search in use over its time):

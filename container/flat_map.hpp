@@ -125,6 +125,22 @@ namespace FlatContainerInternal {
 	concept ThreeWaySearchWithJumps = ThreeWayReplacesComparator<Key, Compare, SearchedKey> && !ThreeWaySearchWithoutJumps<Key, Compare, SearchedKey>
 		&& (std::ranges::range<Key> || !std::is_trivially_copy_constructible_v<Key>);
 
+	// Moves the pointer when the condition is true. Must be compiled to a conditional move for every compiler, target and key type
+	// Check the listings after any change here or to the loops that call it, see container/performance.md. An if statement is not the same:
+	// MSVC 19.52 compiles it to a jump for std::tuple keys
+	template <typename T>
+	FORCE_INLINE void advance_without_jump(const T*& pointer, std::size_t distance, bool condition)
+	{
+	#if defined __clang__ && defined __aarch64__
+		// At -O3, Clang compiles the plain selection to a jump, in spite of the hint. The empty statement hides from it how next is computed
+		const T* next = pointer + distance;
+		__asm__("" : "+r"(next));
+		pointer = UNPREDICTABLE(condition) ? next : pointer;
+	#else
+		pointer += UNPREDICTABLE(condition) ? distance : 0;
+	#endif
+	}
+
 	// Less when the comparator puts the stored key first
 	template <typename Compare, typename Key, typename SearchedKey>
 	[[nodiscard]] FORCE_INLINE auto three_way_order(const Key& stored, const SearchedKey& searched)
@@ -701,7 +717,6 @@ namespace FlatContainerInternal {
 			if constexpr (FlatContainerInternal::ComparesInRegisters<Key, Compare, search_type<Query>>) {
 				// No jump depends on a comparison: with keys in no pattern, the CPU mispredicts half of such jumps, which costs more than the step
 				// The number of steps depends on the size alone, so the loop's own jump is predicted
-				// Every compiler and target must compile the selection to a conditional move, see container/performance.md
 				const Key* first = _keys.data();
 				size_type count = _keys.size();
 				if (count == 0)
@@ -711,7 +726,7 @@ namespace FlatContainerInternal {
 				while (count > 1) {
 					const size_type half = count / 2;
 					const bool before = FlatContainerInternal::ordered_before(_compare, first[half - 1], key);
-					first += UNPREDICTABLE(before) ? half : 0;
+					FlatContainerInternal::advance_without_jump(first, half, before);
 					count -= half;
 				}
 				return static_cast<size_type>(first - _keys.data()) + (FlatContainerInternal::ordered_before(_compare, *first, key) ? 1 : 0);
@@ -760,7 +775,7 @@ namespace FlatContainerInternal {
 				while (count > 1) {
 					const size_type half = count / 2;
 					const bool before = FlatContainerInternal::three_way_order<Compare>(first[half - 1], key) < 0;
-					first += UNPREDICTABLE(before) ? half : 0;
+					FlatContainerInternal::advance_without_jump(first, half, before);
 					count -= half;
 				}
 
