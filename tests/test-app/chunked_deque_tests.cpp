@@ -182,9 +182,11 @@ namespace {
 				subject.push_front(nextValue);
 				oracle.push_front(nextValue);
 				++nextValue;
+				heldStaysValid = holdsIterator;
 			}
 			else if (choice < 62 && !oracle.empty())
 			{
+				heldStaysValid = heldIndex != 0;
 				subject.pop_front();
 				oracle.pop_front();
 			}
@@ -197,14 +199,17 @@ namespace {
 			else if (choice < 86)
 			{
 				const size_t index = oracle.empty() ? 0 : randomIndex(oracle.size() + 1);
-				subject.insert(iteratorAt(subject, index), nextValue);
+				const auto inserted = subject.insert(iteratorAt(subject, index), nextValue);
+				REQUIRE(*inserted == nextValue);
+				REQUIRE(inserted == iteratorAt(subject, index));
 				oracle.insert(std::next(oracle.begin(), static_cast<ptrdiff_t>(index)), nextValue);
 				++nextValue;
 			}
 			else if (choice < 96 && !oracle.empty())
 			{
 				const size_t index = randomIndex(oracle.size());
-				subject.erase(iteratorAt(subject, index));
+				const auto next = subject.erase(iteratorAt(subject, index));
+				REQUIRE(next == iteratorAt(subject, index));
 				oracle.erase(std::next(oracle.begin(), static_cast<ptrdiff_t>(index)));
 				heldStaysValid = index != heldIndex;
 			}
@@ -401,7 +406,7 @@ TEST_CASE("chunked_deque - end() survives everything that adds or drops a block"
 	CHECK(deque.end() == endOfEmpty);
 	CHECK(deque.begin() != endOfEmpty);
 
-	deque.push_front(0);                      // Prepends a block, renumbering every other one
+	deque.push_front(0);                      // Prepends a block
 	CHECK(deque.end() == endOfEmpty);
 
 	deque.insert(iteratorAt(deque, 3), 9);    // Splits a block
@@ -494,7 +499,122 @@ TEST_CASE("chunked_deque - erase returns the following element", "[chunked_deque
 	}
 }
 
-TEST_CASE("chunked_deque - the ends skip and release blocks an erasure emptied", "[chunked_deque]")
+TEST_CASE("chunked_deque - iterators survive pushes and pops at both ends", "[chunked_deque]")
+{
+	chunked_deque<int, 2> deque;
+	fillBack(deque, { 1, 2, 3, 4, 5 });
+	const auto three = iteratorAt(deque, 2);
+	const auto four = std::next(three);
+
+	const auto check = [&] {
+		REQUIRE(*three == 3);
+		REQUIRE(*four == 4);
+		REQUIRE(std::next(three) == four);
+		REQUIRE(std::prev(four) == three);
+		const std::vector<int> values = contents(deque);
+		const auto position = std::find(values.begin(), values.end(), 3);
+		REQUIRE(std::vector<int>(three, deque.end()) == std::vector<int>(position, values.end()));
+		REQUIRE(std::distance(deque.begin(), three) == position - values.begin());
+	};
+
+	for (int value = 0; value > -100; --value) // Grows the pointer map several times
+	{
+		deque.push_front(value);
+		check();
+		deque.push_back(1000 - value);
+		check();
+	}
+
+	while (deque.front() != 3)
+	{
+		deque.pop_front();
+		check();
+	}
+
+	while (deque.back() != 4)
+	{
+		deque.pop_back();
+		check();
+	}
+}
+
+TEST_CASE("chunked_deque - erasure at the ends releases the blocks it empties", "[chunked_deque]")
+{
+	SECTION("A queue that takes its elements out with erase() stays at its size")
+	{
+		// 10 elements span at most 4 blocks of 4, and one more block is retained
+		chunked_deque<int, 4> deque;
+		for (int value = 0; value < 10; ++value)
+			deque.push_back(value);
+
+		for (int value = 10; value < 1000; ++value)
+		{
+			deque.push_back(value);
+			const auto next = deque.erase(deque.begin());
+			REQUIRE(next == deque.begin());
+			REQUIRE(deque.front() == value - 9);
+			REQUIRE(deque.allocated_block_count() <= 5);
+		}
+
+		for (int value = 1000; value < 2000; ++value)
+		{
+			deque.push_front(value);
+			REQUIRE(deque.erase(std::prev(deque.end())) == deque.end());
+			REQUIRE(deque.allocated_block_count() <= 5);
+		}
+
+		CHECK(contents(deque) == std::vector<int>{ 1999, 1998, 1997, 1996, 1995, 1994, 1993, 1992, 1991, 1990 });
+	}
+
+	SECTION("Together with the empty blocks next to them")
+	{
+		chunked_deque<int, 1> deque;
+		fillBack(deque, { 1, 2, 3, 4, 5, 6 });
+		eraseValue(deque, 2);
+		eraseValue(deque, 5);
+		CHECK(deque.allocated_block_count() == 6); // Neither is at an end
+
+		eraseValue(deque, 1);
+		eraseValue(deque, 6);
+		CHECK(contents(deque) == std::vector<int>{ 3, 4 });
+		CHECK(deque.allocated_block_count() == 3); // One is retained
+	}
+
+	SECTION("By remove_if")
+	{
+		chunked_deque<int, 2> deque;
+		for (int value = 0; value < 20; ++value)
+			deque.push_back(value);
+
+		CHECK(deque.remove_if([](int value) { return value != 9; }) == 19);
+		CHECK(deque.allocated_block_count() == 2); // One is retained
+		CHECK(deque.front() == 9);
+		CHECK(deque.back() == 9);
+	}
+
+	SECTION("By a remove_if whose predicate throws later")
+	{
+		chunked_deque<int, 2> deque;
+		fillBack(deque, { 1, 2, 3, 4, 5, 6 });
+		eraseValue(deque, 3);
+		eraseValue(deque, 4); // The middle block is empty when the first one empties too
+
+		CHECK_THROWS_AS(deque.remove_if([](int value) -> bool {
+			if (value == 6)
+				throw std::runtime_error("predicate");
+
+			return true;
+		}), std::runtime_error);
+
+		CHECK(deque.front() == 5);
+		CHECK(contents(deque) == std::vector<int>{ 5, 6 });
+		CHECK(contentsReversed(deque) == std::vector<int>{ 6, 5 });
+		deque.push_front(0);
+		CHECK(contents(deque) == std::vector<int>{ 0, 5, 6 });
+	}
+}
+
+TEST_CASE("chunked_deque - pushes and pops after an erasure emptied the end blocks", "[chunked_deque]")
 {
 	SECTION("Leading blocks")
 	{
@@ -504,9 +624,9 @@ TEST_CASE("chunked_deque - the ends skip and release blocks an erasure emptied",
 		eraseValue(deque, 2);
 		eraseValue(deque, 3);
 
-		CHECK(deque.front() == 4);          // Scans past three empty blocks
+		CHECK(deque.front() == 4);
 		CHECK(*deque.begin() == 4);
-		deque.pop_front();                  // Releases them
+		deque.pop_front();
 		CHECK(deque.empty());
 	}
 
@@ -528,10 +648,11 @@ TEST_CASE("chunked_deque - the ends skip and release blocks an erasure emptied",
 		chunked_deque<int, 2> deque;
 		fillBack(deque, { 1, 2, 3, 4 });
 		eraseValue(deque, 3);
-		eraseValue(deque, 4); // The second block is now empty but still present
+		eraseValue(deque, 4);
 
 		deque.push_back(5);
 		CHECK(contents(deque) == std::vector<int>{ 1, 2, 5 });
+		CHECK(deque.allocated_block_count() == 2);
 	}
 
 	SECTION("A push_front after the front block was emptied")

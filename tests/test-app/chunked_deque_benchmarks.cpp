@@ -545,6 +545,29 @@ void benchmarkEraseEveryEighth()
 	}
 }
 
+template <typename Container>
+void benchmarkDrainByErase()
+{
+	for (const size_t elementCount : elementCounts)
+	{
+		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForPositionedWork)
+			continue;
+
+		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
+		{
+			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
+
+			meter.measure([&containers](int run) {
+				Container& container = containers[static_cast<size_t>(run)];
+				while (!container.empty())
+					container.erase(container.begin());
+
+				return container.size();
+			});
+		};
+	}
+}
+
 // matchesFor(elementCount) returns the predicate over element indexes; it is called outside the measured region.
 template <typename Container, auto matchesFor>
 void benchmarkRemoveIf()
@@ -695,6 +718,11 @@ TEST_CASE("Benchmark - random erase", "[!benchmark]")
 TEST_CASE("Benchmark - erase every 8th in one pass", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkEraseEveryEighth);
+}
+
+TEST_CASE("Benchmark - drain by erasing the first element", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES, benchmarkDrainByErase);
 }
 
 TEST_CASE("Benchmark - remove_if every 8th", "[!benchmark]")

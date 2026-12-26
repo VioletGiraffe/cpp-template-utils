@@ -31,21 +31,20 @@ DISABLE_MSVC_WARNING(4324) // 'Block': structure was padded due to alignment spe
 // which reuse erased slots on insertion and are therefore unordered.
 //
 // Invariants:
-//   _size == 0 iff the map holds no blocks: an operation that empties the container re-anchors it, and a new
-//   block joins the map only once its first element is constructed.
+//   _size == 0 iff the map holds no blocks: a new block joins the map only once its first element is constructed.
+//   The first and the last block of the map hold an element each: an operation that empties an end block releases it,
+//   together with the empty blocks next to it. Interior blocks may be empty, and are released only once they are at an end.
 //   push_back writes above a block's last live slot and push_front below its first, so neither can land out
 //   of sequence. Either may reuse a slot an erasure freed at that end.
-//   Interior blocks may be empty; only the end operations release blocks, and only at the end they touch.
 //
 // Element requirements: destructible and move-constructible. insert() additionally requires a non-throwing
 // move: making room in a block relocates part of it, and a throw part-way would leave the sequence broken.
 //
 // Iterator validity:
 //   end() is never invalidated.
-//   insert(), push_front() and pop_front() invalidate every iterator: each can add or drop a block ahead of
-//   the others, renumbering them.
-//   push_back(), pop_back(), erase() and remove_if() leave the other iterators valid; emptying the container
-//   invalidates all.
+//   insert() invalidates every iterator: it can renumber the blocks.
+//   The pushes, the pops, erase() and remove_if() invalidate only the iterators to the elements they remove.
+//   Swapping or moving the container invalidates every iterator but end(), unlike std::deque: an iterator refers to the container object.
 //   References to elements survive every operation but an insert() between two adjacent slots of one block,
 //   which makes room by relocating some of that block's elements.
 template <typename T, size_t BlockSize = 64>
@@ -91,9 +90,11 @@ private:
 	// maskAbove runs to bit 63; every use that can reach past the last slot must be bounded by this.
 	static constexpr uint64_t slotsMask = BlockSize == 64 ? ~uint64_t{ 0 } : maskBelow(BlockSize);
 
-	// The block ordinal of end(). A fixed value rather than the block count, so that end() means the same
-	// thing before and after an operation that adds or drops a block.
-	static constexpr size_t endOrdinal = static_cast<size_t>(-1);
+	// The slot of end(), with block number 0. No element has this slot, so end() stays the same whatever blocks are added or released.
+	// A reserved block number would not do: the numbers wrap around, so a block can get any of them.
+	static constexpr size_t endSlot = BlockSize;
+	// Far from 0, the block number of end(): the number alone then tells an iterator from end(). Only speed depends on it.
+	static constexpr size_t initialBlockNumber = static_cast<size_t>(-1) / 2 + 1;
 
 	// Not std::countr_zero / countl_zero: they handle a zero mask, and MSVC without /arch:AVX2 tests the CPU for tzcnt / lzcnt on every call
 	[[nodiscard]] static FORCE_INLINE size_t lowestSlot(uint64_t mask) noexcept
@@ -176,16 +177,21 @@ public:
 
 		template <bool OtherConst> requires (IsConst && !OtherConst)
 		basic_iterator(const basic_iterator<OtherConst>& other) noexcept :
-			_container{ other._container }, _blockOrdinal{ other._blockOrdinal }, _slot{ other._slot }
+			_container{ other._container }, _blockNumber{ other._blockNumber }, _slot{ other._slot }
 		{}
 
-		[[nodiscard]] FORCE_INLINE reference operator*() const noexcept { return _container->blockAt(_blockOrdinal).at(_slot); }
+		[[nodiscard]] FORCE_INLINE reference operator*() const noexcept
+		{
+			assert(_slot != endSlot);
+			return _container->blockAt(_blockNumber).at(_slot);
+		}
+
 		[[nodiscard]] FORCE_INLINE pointer operator->() const noexcept { return &operator*(); }
 
 		FORCE_INLINE basic_iterator& operator++() noexcept
 		{
-			assert(_blockOrdinal < _container->_blockCount);
-			const uint64_t mask = _container->blockAt(_blockOrdinal).mask;
+			assert(_slot != endSlot);
+			const uint64_t mask = _container->blockAt(_blockNumber).mask;
 			// Not redundant with the scan below: a live next slot costs one increment of the slot, where the scan
 			// makes every step wait on a shift, an and and a bit scan
 			// Needs no bound check: _slot < BlockSize <= 64 keeps the shift defined, and the mask holds no bit past the last slot
@@ -202,10 +208,9 @@ public:
 				return *this;
 			}
 
-			_slot = 0;
-			while (++_blockOrdinal < _container->_blockCount)
+			while (++_blockNumber != _container->_endBlock)
 			{
-				const uint64_t nextMask = _container->blockAt(_blockOrdinal).mask;
+				const uint64_t nextMask = _container->blockAt(_blockNumber).mask;
 				if (nextMask != 0)
 				{
 					_slot = lowestSlot(nextMask);
@@ -213,19 +218,20 @@ public:
 				}
 			}
 
-			_blockOrdinal = endOrdinal;
+			_blockNumber = 0;
+			_slot = endSlot;
 			return *this;
 		}
 
 		FORCE_INLINE basic_iterator& operator--() noexcept
 		{
-			if (_blockOrdinal == endOrdinal)
+			if (_slot == endSlot)
 			{
-				_blockOrdinal = _container->_blockCount; // Walk back from one past the last block
+				_blockNumber = _container->_endBlock; // Walk back from one past the last block
 			}
 			else
 			{
-				const uint64_t mask = _container->blockAt(_blockOrdinal).mask;
+				const uint64_t mask = _container->blockAt(_blockNumber).mask;
 				if ((((mask << 1) >> _slot) & 1) != 0) // The fast path of operator++, mirrored: slot 0 reads the zero shifted in
 				{
 					--_slot;
@@ -240,9 +246,9 @@ public:
 				}
 			}
 
-			while (_blockOrdinal > 0)
+			while (_blockNumber != _container->_firstBlock)
 			{
-				const uint64_t mask = _container->blockAt(--_blockOrdinal).mask;
+				const uint64_t mask = _container->blockAt(--_blockNumber).mask;
 				if (mask != 0)
 				{
 					_slot = highestSlot(mask);
@@ -260,18 +266,19 @@ public:
 		template <bool OtherConst>
 		[[nodiscard]] FORCE_INLINE bool operator==(const basic_iterator<OtherConst>& other) const noexcept
 		{
-			return _blockOrdinal == other._blockOrdinal && _slot == other._slot;
+			// The number first: it is known before the slot, which a step over a gap has to compute. See also initialBlockNumber.
+			return _blockNumber == other._blockNumber && _slot == other._slot;
 		}
 
 	private:
-		basic_iterator(container_type* container, size_t blockOrdinal, size_t slot) noexcept :
-			_container{ container }, _blockOrdinal{ blockOrdinal }, _slot{ slot }
+		basic_iterator(container_type* container, size_t blockNumber, size_t slot) noexcept :
+			_container{ container }, _blockNumber{ blockNumber }, _slot{ slot }
 		{}
 
 		friend class basic_iterator<!IsConst>;
 
 		container_type* _container = nullptr;
-		size_t _blockOrdinal = 0;
+		size_t _blockNumber = 0;
 		size_t _slot = 0;
 	};
 
@@ -285,9 +292,9 @@ public:
 		chunked_deque{}
 	{
 		reserveMapCapacity((other._size + BlockSize - 1) / BlockSize);
-		for (size_t ordinal = 0; ordinal < other._blockCount; ++ordinal)
+		for (size_t number = other._firstBlock; number != other._endBlock; ++number)
 		{
-			const Block& block = other.blockAt(ordinal);
+			const Block& block = other.blockAt(number);
 			if constexpr (std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T>)
 			{
 				if (block.mask != 0 && withoutLowestRun(block.mask) == 0)
@@ -340,8 +347,8 @@ public:
 	{
 		std::swap(_map, other._map);
 		std::swap(_mapCapacity, other._mapCapacity);
-		std::swap(_mapHead, other._mapHead);
-		std::swap(_blockCount, other._blockCount);
+		std::swap(_firstBlock, other._firstBlock);
+		std::swap(_endBlock, other._endBlock);
 		std::swap(_freeBlocks, other._freeBlocks);
 		std::swap(_freeBlockCount, other._freeBlockCount);
 		std::swap(_retainedBlockLimit, other._retainedBlockLimit);
@@ -364,7 +371,7 @@ public:
 		if (blockCount > _retainedBlockLimit)
 			_retainedBlockLimit = blockCount;
 
-		while (_blockCount + _freeBlockCount < blockCount)
+		while (linkedBlockCount() + _freeBlockCount < blockCount)
 		{
 			Block* block = new Block;
 			block->nextFree = _freeBlocks;
@@ -382,26 +389,25 @@ public:
 
 	// Blocks currently allocated, in use and held in reserve together. There is no capacity() to go with it:
 	// an erasure can strand slots that no push will reach, so no element count can be promised.
-	[[nodiscard]] size_t allocated_block_count() const noexcept { return _blockCount + _freeBlockCount; }
+	[[nodiscard]] size_t allocated_block_count() const noexcept { return linkedBlockCount() + _freeBlockCount; }
 
-	[[nodiscard]] iterator begin() noexcept { const auto [block, slot] = frontPosition(); return { this, block, slot }; }
-	[[nodiscard]] const_iterator begin() const noexcept { const auto [block, slot] = frontPosition(); return { this, block, slot }; }
+	[[nodiscard]] iterator begin() noexcept { const auto [block, slot] = beginPosition(); return { this, block, slot }; }
+	[[nodiscard]] const_iterator begin() const noexcept { const auto [block, slot] = beginPosition(); return { this, block, slot }; }
 	[[nodiscard]] const_iterator cbegin() const noexcept { return begin(); }
 
-	[[nodiscard]] iterator end() noexcept { return { this, endOrdinal, 0 }; }
-	[[nodiscard]] const_iterator end() const noexcept { return { this, endOrdinal, 0 }; }
+	[[nodiscard]] iterator end() noexcept { return { this, 0, endSlot }; }
+	[[nodiscard]] const_iterator end() const noexcept { return { this, 0, endSlot }; }
 	[[nodiscard]] const_iterator cend() const noexcept { return end(); }
 
-	[[nodiscard]] FORCE_INLINE T& front() noexcept { const auto [block, slot] = frontPosition(); return blockAt(block).at(slot); }
-	[[nodiscard]] FORCE_INLINE const T& front() const noexcept { const auto [block, slot] = frontPosition(); return blockAt(block).at(slot); }
+	[[nodiscard]] FORCE_INLINE T& front() noexcept { Block& block = blockAt(_firstBlock); return block.at(lowestSlot(block.mask)); }
+	[[nodiscard]] FORCE_INLINE const T& front() const noexcept { return const_cast<chunked_deque&>(*this).front(); }
 
-	[[nodiscard]] FORCE_INLINE T& back() noexcept { const auto [block, slot] = backPosition(); return blockAt(block).at(slot); }
-	[[nodiscard]] FORCE_INLINE const T& back() const noexcept { const auto [block, slot] = backPosition(); return blockAt(block).at(slot); }
+	[[nodiscard]] FORCE_INLINE T& back() noexcept { Block& block = blockAt(_endBlock - 1); return block.at(highestSlot(block.mask)); }
+	[[nodiscard]] FORCE_INLINE const T& back() const noexcept { return const_cast<chunked_deque&>(*this).back(); }
 
 	// Constant in a container changed only by pushes and pops at its ends: there are no gaps between the elements.
 	// Linear in the block count with gaps, which insert(), erase() and remove_if() can lead to: the live elements of every block
 	// between the index and the nearer end of the sequence have to be counted.
-	// Empty blocks that erase() or remove_if() leaves at the ends are skipped one by one, with or without gaps.
 	[[nodiscard]] FORCE_INLINE T& operator[](size_t index) noexcept { const auto [block, slot] = positionAt(index); return blockAt(block).at(slot); }
 	[[nodiscard]] FORCE_INLINE const T& operator[](size_t index) const noexcept { const auto [block, slot] = positionAt(index); return blockAt(block).at(slot); }
 
@@ -425,26 +431,26 @@ public:
 	template <typename Func>
 	void for_each(Func func)
 	{
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
-			forEachInBlock(blockAt(ordinal), func);
+		for (size_t number = _firstBlock; number != _endBlock; ++number)
+			forEachInBlock(blockAt(number), func);
 	}
 
 	template <typename Func>
 	void for_each(Func func) const
 	{
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
-			forEachInBlock(blockAt(ordinal), func);
+		for (size_t number = _firstBlock; number != _endBlock; ++number)
+			forEachInBlock(blockAt(number), func);
 	}
 
 	template <typename... Args>
 	FORCE_INLINE T& emplace_back(Args&&... args)
 	{
-		if (_blockCount != 0)
+		if (_firstBlock != _endBlock)
 		{
-			Block& block = blockAt(_blockCount - 1);
+			Block& block = blockAt(_endBlock - 1);
 			// One past the last live slot, so an append can never land before a live element. Slots above it
 			// are dead - an erasure left them - and appending there reclaims them.
-			const size_t slot = block.mask == 0 ? 0 : highestSlot(block.mask) + 1;
+			const size_t slot = highestSlot(block.mask) + 1;
 			if (slot < BlockSize)
 				return construct(block, slot, std::forward<Args>(args)...);
 		}
@@ -457,8 +463,7 @@ public:
 	template <typename... Args>
 	FORCE_INLINE T& emplace_front(Args&&... args)
 	{
-		trimFront();
-		if (_blockCount == 0)
+		if (_firstBlock == _endBlock)
 		{
 			// Slot 0, not the top of the block: a container only ever pushed to the back must not pay for the
 			// room a push_front would want below.
@@ -467,9 +472,10 @@ public:
 			return block->at(0);
 		}
 
-		const size_t lowest = lowestSlot(blockAt(0).mask);
+		Block& firstBlock = blockAt(_firstBlock);
+		const size_t lowest = lowestSlot(firstBlock.mask);
 		if (lowest > 0)
-			return construct(blockAt(0), lowest - 1, std::forward<Args>(args)...);
+			return construct(firstBlock, lowest - 1, std::forward<Args>(args)...);
 
 		Block* block = newBlockHolding(BlockSize - 1, std::forward<Args>(args)...);
 		linkBlockAtFront(block);
@@ -484,33 +490,33 @@ public:
 	FORCE_INLINE void pop_front() noexcept
 	{
 		assert(_size != 0);
-		trimFront();
-		Block& block = blockAt(0);
-		destroy(block, lowestSlot(block.mask));
-		onErased();
+		Block& block = blockAt(_firstBlock);
+		if (destroy(block, lowestSlot(block.mask)) == 0)
+			trimFront();
 	}
 
 	FORCE_INLINE void pop_back() noexcept
 	{
 		assert(_size != 0);
-		trimBack();
-		Block& block = blockAt(_blockCount - 1);
-		destroy(block, highestSlot(block.mask));
-		onErased();
+		Block& block = blockAt(_endBlock - 1);
+		if (destroy(block, highestSlot(block.mask)) == 0)
+			trimBack();
 	}
 
 	// Returns an iterator to the element after the erased one.
 	FORCE_INLINE iterator erase(const_iterator pos) noexcept
 	{
 		assert(pos != cend());
-		iterator next{ this, pos._blockOrdinal, pos._slot };
+		iterator next{ this, pos._blockNumber, pos._slot };
 		++next;
 
-		destroy(blockAt(pos._blockOrdinal), pos._slot);
-		if (onErased())
-			return end();
+		if (destroy(blockAt(pos._blockNumber), pos._slot) == 0)
+		{
+			trimFront();
+			trimBack();
+		}
 
-		assertOccupancyMatchesSize();
+		assertInvariants();
 		return next;
 	}
 
@@ -520,9 +526,10 @@ public:
 	size_t remove_if(Pred pred)
 	{
 		const size_t oldSize = _size;
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
+		for (size_t nextNumber = _firstBlock; nextNumber != _endBlock;)
 		{
-			Block& block = blockAt(ordinal);
+			const size_t number = nextNumber++;
+			Block& block = blockAt(number);
 			const uint64_t mask = block.mask;
 			if (mask == 0)
 				continue;
@@ -552,14 +559,18 @@ public:
 
 			block.mask = mask & ~matches;
 			_size -= static_cast<size_t>(std::popcount(matches));
+
+			// Not after the loop: pred can throw for a later block, and the first block must hold an element then too
+			if (matches == mask && number == _firstBlock)
+			{
+				trimFront();
+				nextNumber = _firstBlock;
+			}
 		}
 
-		const size_t removedCount = oldSize - _size;
-		if (_size == 0)
-			resetToEmpty();
-
-		assertOccupancyMatchesSize();
-		return removedCount;
+		trimBack();
+		assertInvariants();
+		return oldSize - _size;
 	}
 
 	// Inserts before pos: into a free slot next to the insertion point, else into an empty or a new block between pos
@@ -585,45 +596,45 @@ public:
 		const_iterator predecessor = pos;
 		--predecessor;
 
-		const auto constructAt = [&](size_t ordinal, size_t slot) -> iterator {
-			construct(blockAt(ordinal), slot, std::forward<Args>(args)...);
-			assertOccupancyMatchesSize();
-			return { this, ordinal, slot };
+		const auto constructAt = [&](size_t blockNumber, size_t slot) -> iterator {
+			construct(blockAt(blockNumber), slot, std::forward<Args>(args)...);
+			assertInvariants();
+			return { this, blockNumber, slot };
 		};
 
-		if (predecessor._blockOrdinal == pos._blockOrdinal)
+		if (predecessor._blockNumber == pos._blockNumber)
 		{
 			// Between two live slots of one block every slot is free, so this fails only when they are adjacent.
-			const uint64_t gap = ~blockAt(pos._blockOrdinal).mask & maskAbove(predecessor._slot) & maskBelow(pos._slot);
+			const uint64_t gap = ~blockAt(pos._blockNumber).mask & maskAbove(predecessor._slot) & maskBelow(pos._slot);
 			if (gap == 0)
 			{
-				const Shift shift = shortestShift(blockAt(pos._blockOrdinal).mask, pos._slot);
+				const Shift shift = shortestShift(blockAt(pos._blockNumber).mask, pos._slot);
 				if (shift.elementCount <= maxShiftedElementCount)
-					return emplaceByShifting(pos._blockOrdinal, pos._slot, shift, std::forward<Args>(args)...);
+					return emplaceByShifting(pos._blockNumber, pos._slot, shift, std::forward<Args>(args)...);
 
-				return emplaceBySplitting(pos._blockOrdinal, pos._slot, std::forward<Args>(args)...);
+				return emplaceBySplitting(pos._blockNumber, pos._slot, std::forward<Args>(args)...);
 			}
 
-			return constructAt(pos._blockOrdinal, lowestSlot(gap));
+			return constructAt(pos._blockNumber, lowestSlot(gap));
 		}
 
 		// pos is the first live element of its block and the predecessor the last of an earlier one, so the slots
 		// below pos and above the predecessor are all free, and so is every block between the two.
-		if (const uint64_t freeBelow = ~blockAt(pos._blockOrdinal).mask & maskBelow(pos._slot); freeBelow != 0)
-			return constructAt(pos._blockOrdinal, highestSlot(freeBelow));
+		if (const uint64_t freeBelow = ~blockAt(pos._blockNumber).mask & maskBelow(pos._slot); freeBelow != 0)
+			return constructAt(pos._blockNumber, highestSlot(freeBelow));
 
-		if (const uint64_t freeAbove = ~blockAt(predecessor._blockOrdinal).mask & maskAbove(predecessor._slot) & slotsMask; freeAbove != 0)
-			return constructAt(predecessor._blockOrdinal, lowestSlot(freeAbove));
+		if (const uint64_t freeAbove = ~blockAt(predecessor._blockNumber).mask & maskAbove(predecessor._slot) & slotsMask; freeAbove != 0)
+			return constructAt(predecessor._blockNumber, lowestSlot(freeAbove));
 
 		// The middle slot leaves room on both sides for further insertions at this point
 		constexpr size_t middleSlot = BlockSize / 2;
-		const size_t between = predecessor._blockOrdinal + 1;
-		if (between < pos._blockOrdinal)
+		const size_t between = predecessor._blockNumber + 1;
+		if (between != pos._blockNumber)
 			return constructAt(between, middleSlot);
 
-		insertBlockAt(between, newBlockHolding(middleSlot, std::forward<Args>(args)...));
-		assertOccupancyMatchesSize();
-		return { this, between, middleSlot };
+		const size_t newNumber = insertBlockBefore(pos._blockNumber, newBlockHolding(middleSlot, std::forward<Args>(args)...));
+		assertInvariants();
+		return { this, newNumber, middleSlot };
 	}
 
 	iterator insert(const_iterator pos, const T& item) { return emplace(pos, item); }
@@ -631,75 +642,62 @@ public:
 
 	void clear() noexcept
 	{
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
+		for (; _firstBlock != _endBlock; ++_firstBlock)
 		{
-			Block& block = blockAt(ordinal);
+			Block& block = blockAt(_firstBlock);
 			forEachInBlock(block, []([[maybe_unused]] T& item) { item.~T(); });
 			block.mask = 0;
+			recycleBlock(&block);
 		}
 
 		_size = 0;
-		resetToEmpty();
 	}
 
 private:
-	[[nodiscard]] FORCE_INLINE Block& blockAt(size_t ordinal) noexcept
+	[[nodiscard]] FORCE_INLINE size_t linkedBlockCount() const noexcept { return _endBlock - _firstBlock; }
+
+	[[nodiscard]] FORCE_INLINE Block*& mapEntry(size_t number) noexcept { return _map[number & (_mapCapacity - 1)]; }
+
+	[[nodiscard]] FORCE_INLINE Block& blockAt(size_t number) noexcept
 	{
-		assert(ordinal < _blockCount);
-		return *_map[(_mapHead + ordinal) & (_mapCapacity - 1)];
+		assert(number - _firstBlock < linkedBlockCount());
+		return *mapEntry(number);
 	}
 
-	[[nodiscard]] FORCE_INLINE const Block& blockAt(size_t ordinal) const noexcept
+	[[nodiscard]] FORCE_INLINE const Block& blockAt(size_t number) const noexcept
 	{
-		return const_cast<chunked_deque&>(*this).blockAt(ordinal);
+		return const_cast<chunked_deque&>(*this).blockAt(number);
 	}
 
-	// The end blocks may be empty when an erasure emptied them, so both ends scan rather than assume.
-	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> frontPosition() const noexcept
+	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> beginPosition() const noexcept
 	{
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
-		{
-			if (const uint64_t mask = blockAt(ordinal).mask; mask != 0)
-				return { ordinal, lowestSlot(mask) };
-		}
+		if (_firstBlock == _endBlock)
+			return { 0, endSlot };
 
-		return { endOrdinal, 0 };
-	}
-
-	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> backPosition() const noexcept
-	{
-		for (size_t ordinal = _blockCount; ordinal > 0; --ordinal)
-		{
-			if (const uint64_t mask = blockAt(ordinal - 1).mask; mask != 0)
-				return { ordinal - 1, highestSlot(mask) };
-		}
-
-		return { endOrdinal, 0 };
+		return { _firstBlock, lowestSlot(blockAt(_firstBlock).mask) };
 	}
 
 	// With gaps, counts from whichever end of the sequence is nearer to index
 	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> positionAt(size_t index) const noexcept
 	{
 		assert(index < _size);
-		const auto [frontBlock, frontSlot] = frontPosition();
-		const auto [backBlock, backSlot] = backPosition();
-		// Slots numbered through all blocks
-		const size_t firstSlot = frontBlock * BlockSize + frontSlot;
-		const size_t lastSlot = backBlock * BlockSize + backSlot;
+		// Slots counted from the start of the first block
+		const size_t firstSlot = lowestSlot(blockAt(_firstBlock).mask);
+		const size_t lastSlot = (linkedBlockCount() - 1) * BlockSize + highestSlot(blockAt(_endBlock - 1).mask);
 		if (lastSlot - firstSlot + 1 == _size) // No gaps: every slot between the first and the last element is live
-			return { (firstSlot + index) / BlockSize, (firstSlot + index) % BlockSize };
+			return { _firstBlock + (firstSlot + index) / BlockSize, (firstSlot + index) % BlockSize };
 
 		if (index < _size / 2)
 		{
-			for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
+			for (size_t number = _firstBlock; number != _endBlock; ++number)
 			{
-				const uint64_t mask = blockAt(ordinal).mask;
+				const uint64_t mask = blockAt(number).mask;
 				// Not redundant with the count below: x86 Clang without -mpopcnt computes a popcount with a dozen instructions, and a
 				// full block needs no search for the slot
 				if (mask == slotsMask)
 				{
 					if (index < BlockSize)
-						return { ordinal, index };
+						return { number, index };
 
 					index -= BlockSize;
 					continue;
@@ -707,7 +705,7 @@ private:
 
 				const size_t liveCount = static_cast<size_t>(std::popcount(mask));
 				if (index < liveCount)
-					return { ordinal, nthSlot(mask, index) };
+					return { number, nthSlot(mask, index) };
 
 				index -= liveCount;
 			}
@@ -715,13 +713,13 @@ private:
 		else
 		{
 			size_t indexFromBack = _size - 1 - index;
-			for (size_t ordinal = _blockCount; ordinal > 0; --ordinal)
+			for (size_t number = _endBlock; number != _firstBlock; --number)
 			{
-				const uint64_t mask = blockAt(ordinal - 1).mask;
+				const uint64_t mask = blockAt(number - 1).mask;
 				if (mask == slotsMask)
 				{
 					if (indexFromBack < BlockSize)
-						return { ordinal - 1, BlockSize - 1 - indexFromBack };
+						return { number - 1, BlockSize - 1 - indexFromBack };
 
 					indexFromBack -= BlockSize;
 					continue;
@@ -729,24 +727,23 @@ private:
 
 				const size_t liveCount = static_cast<size_t>(std::popcount(mask));
 				if (indexFromBack < liveCount)
-					return { ordinal - 1, nthSlot(mask, liveCount - 1 - indexFromBack) };
+					return { number - 1, nthSlot(mask, liveCount - 1 - indexFromBack) };
 
 				indexFromBack -= liveCount;
 			}
 		}
 
-		return { endOrdinal, 0 };
+		return { 0, endSlot };
 	}
 
 	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> positionAtOrEnd(size_t index) const noexcept
 	{
-		return index == _size ? std::pair<size_t, size_t>{ endOrdinal, 0 } : positionAt(index);
+		return index == _size ? std::pair<size_t, size_t>{ 0, endSlot } : positionAt(index);
 	}
 
 	[[nodiscard]] iterator backPositionIterator() noexcept
 	{
-		const auto [block, slot] = backPosition();
-		return { this, block, slot };
+		return { this, _endBlock - 1, highestSlot(blockAt(_endBlock - 1).mask) };
 	}
 
 	// Calls func with the slot of every set bit, lowest first
@@ -781,19 +778,19 @@ private:
 		forEachSlot(mask, [&block, &func](size_t slot) { func(block.at(slot)); });
 	}
 
-	// push_back of count adjacent elements. Requires a non-empty last block, if any, and reserved map slots for the new blocks.
+	// push_back of count adjacent elements. Requires reserved map slots for the new blocks.
 	void appendTrivialCopies(const T* items, size_t count)
 	{
 		while (count != 0)
 		{
-			size_t slot = _blockCount != 0 ? highestSlot(blockAt(_blockCount - 1).mask) + 1 : BlockSize;
+			size_t slot = _firstBlock != _endBlock ? highestSlot(blockAt(_endBlock - 1).mask) + 1 : BlockSize;
 			if (slot == BlockSize)
 			{
 				linkBlockAtBack(acquireBlock());
 				slot = 0;
 			}
 
-			Block& block = blockAt(_blockCount - 1);
+			Block& block = blockAt(_endBlock - 1);
 			const size_t copiedCount = count < BlockSize - slot ? count : BlockSize - slot;
 			memcpy(block.address(slot), items, copiedCount * sizeof(T));
 			block.mask |= (slotsMask >> (BlockSize - copiedCount)) << slot;
@@ -813,51 +810,35 @@ private:
 		return *item;
 	}
 
-	FORCE_INLINE void destroy(Block& block, size_t slot) noexcept
+	// Returns the mask of the elements left in the block.
+	// Test that value, not block.mask: _size can alias the mask, so the compiler would load it from memory again.
+	[[nodiscard]] FORCE_INLINE uint64_t destroy(Block& block, size_t slot) noexcept
 	{
 		assert((block.mask & bitOf(slot)) != 0);
 		block.at(slot).~T();
-		block.mask &= ~bitOf(slot);
-	}
-
-	// Common tail of the single-element removals. Returns true if the container is now empty.
-	FORCE_INLINE bool onErased() noexcept
-	{
+		const uint64_t remaining = block.mask & ~bitOf(slot);
+		block.mask = remaining;
 		--_size;
-		if (_size != 0)
-			return false;
-
-		resetToEmpty();
-		return true;
+		return remaining;
 	}
 
+	// Release the empty blocks at one end. Every removal that can empty an end block must call them: see the invariants.
 	FORCE_INLINE void trimFront() noexcept
 	{
-		while (_blockCount > 0 && blockAt(0).mask == 0)
+		while (_firstBlock != _endBlock && blockAt(_firstBlock).mask == 0)
 		{
-			recycleBlock(_map[_mapHead]);
-			_mapHead = (_mapHead + 1) & (_mapCapacity - 1);
-			--_blockCount;
+			recycleBlock(&blockAt(_firstBlock));
+			++_firstBlock;
 		}
 	}
 
 	FORCE_INLINE void trimBack() noexcept
 	{
-		while (_blockCount > 0 && blockAt(_blockCount - 1).mask == 0)
+		while (_firstBlock != _endBlock && blockAt(_endBlock - 1).mask == 0)
 		{
-			recycleBlock(&blockAt(_blockCount - 1));
-			--_blockCount;
+			recycleBlock(&blockAt(_endBlock - 1));
+			--_endBlock;
 		}
-	}
-
-	void resetToEmpty() noexcept
-	{
-		assert(_size == 0);
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
-			recycleBlock(&blockAt(ordinal));
-
-		_blockCount = 0;
-		_mapHead = 0;
 	}
 
 	[[nodiscard]] Block* acquireBlock()
@@ -911,7 +892,7 @@ private:
 	template <typename... Args>
 	[[nodiscard]] Block* newBlockHolding(size_t slot, Args&&... args)
 	{
-		reserveMapCapacity(_blockCount + 1);
+		reserveMapCapacity(linkedBlockCount() + 1);
 		Block* block = acquireBlock();
 		try
 		{
@@ -926,41 +907,43 @@ private:
 		return block;
 	}
 
-	// The pushes link new blocks through these, never through insertBlockAt: its shifting loops would make emplace_back and
+	// The pushes link new blocks through these, never through insertBlockBefore: its shifting loops would make emplace_back and
 	// emplace_front too large to inline into the caller's loop.
 	// Never move the pushes' new-block path out of line instead: a call that receives this makes a local container escape
 	// into memory, and every push then reloads the members from the stack.
 	FORCE_INLINE void linkBlockAtBack(Block* block) noexcept
 	{
-		_map[(_mapHead + _blockCount) & (_mapCapacity - 1)] = block;
-		++_blockCount;
+		mapEntry(_endBlock) = block;
+		++_endBlock;
 	}
 
 	FORCE_INLINE void linkBlockAtFront(Block* block) noexcept
 	{
-		_mapHead = (_mapHead + _mapCapacity - 1) & (_mapCapacity - 1);
-		_map[_mapHead] = block;
-		++_blockCount;
+		--_firstBlock;
+		mapEntry(_firstBlock) = block;
 	}
 
-	// Places a block mid-map for insert(), moving the shorter side of the map by one. Requires a reserved map slot.
-	void insertBlockAt(size_t ordinal, Block* block) noexcept
+	// Places a block mid-map for insert(), ahead of the block with the given number, or at the back for _endBlock.
+	// Renumbers the blocks on the shorter side of it. Returns the number of the placed block. Requires a reserved map slot.
+	[[nodiscard]] size_t insertBlockBefore(size_t number, Block* block) noexcept
 	{
-		assert(_blockCount < _mapCapacity && ordinal <= _blockCount);
-		if (ordinal < _blockCount - ordinal)
+		assert(linkedBlockCount() < _mapCapacity && number - _firstBlock <= linkedBlockCount());
+		if (number - _firstBlock < _endBlock - number)
 		{
-			_mapHead = (_mapHead + _mapCapacity - 1) & (_mapCapacity - 1);
-			for (size_t i = 0; i < ordinal; ++i)
-				_map[(_mapHead + i) & (_mapCapacity - 1)] = _map[(_mapHead + i + 1) & (_mapCapacity - 1)];
+			--_firstBlock;
+			--number;
+			for (size_t i = _firstBlock; i != number; ++i)
+				mapEntry(i) = mapEntry(i + 1);
 		}
 		else
 		{
-			for (size_t i = _blockCount; i > ordinal; --i)
-				_map[(_mapHead + i) & (_mapCapacity - 1)] = _map[(_mapHead + i - 1) & (_mapCapacity - 1)];
+			for (size_t i = _endBlock; i != number; --i)
+				mapEntry(i) = mapEntry(i - 1);
+			++_endBlock;
 		}
 
-		_map[(_mapHead + ordinal) & (_mapCapacity - 1)] = block;
-		++_blockCount;
+		mapEntry(number) = block;
+		return number;
 	}
 
 	// Only the pointer map is ever copied wholesale - one word per block, against a block of elements that
@@ -975,13 +958,12 @@ private:
 			newCapacity *= 2;
 
 		Block** newMap = new Block*[newCapacity];
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
-			newMap[ordinal] = _map[(_mapHead + ordinal) & (_mapCapacity - 1)];
+		for (size_t number = _firstBlock; number != _endBlock; ++number)
+			newMap[number & (newCapacity - 1)] = mapEntry(number);
 
 		delete[] _map;
 		_map = newMap;
 		_mapCapacity = newCapacity;
-		_mapHead = 0;
 	}
 
 	// Leaves the masks to the caller
@@ -1030,11 +1012,11 @@ private:
 
 	// The new element is constructed before anything moves: its arguments may refer to an element about to be relocated.
 	template <typename... Args>
-	iterator emplaceByShifting(size_t ordinal, size_t slot, Shift shift, Args&&... args)
+	iterator emplaceByShifting(size_t blockNumber, size_t slot, Shift shift, Args&&... args)
 	{
 		T item(std::forward<Args>(args)...);
 
-		Block& block = blockAt(ordinal);
+		Block& block = blockAt(blockNumber);
 		const size_t newSlot = shift.isUp ? slot : slot - 1;
 		if (shift.isUp)
 		{
@@ -1049,8 +1031,8 @@ private:
 
 		::new (block.address(newSlot)) T(std::move(item));
 		++_size;
-		assertOccupancyMatchesSize();
-		return { this, ordinal, newSlot };
+		assertInvariants();
+		return { this, blockNumber, newSlot };
 	}
 
 	// Relocates count adjacent elements, the lowest at firstSlot, one slot up. The slot above them must be free.
@@ -1081,38 +1063,42 @@ private:
 	// beside it, and the new element goes into that block, next to the split.
 	// The new element is constructed before anything moves: its arguments may refer to an element about to be relocated.
 	template <typename... Args>
-	iterator emplaceBySplitting(size_t ordinal, size_t slot, Args&&... args)
+	iterator emplaceBySplitting(size_t blockNumber, size_t slot, Args&&... args)
 	{
-		Block& block = blockAt(ordinal);
+		Block& block = blockAt(blockNumber);
 		const uint64_t lower = block.mask & maskBelow(slot);
 		const uint64_t upper = block.mask & ~lower;
 		const size_t lowerCount = static_cast<size_t>(std::popcount(lower));
 		const bool relocatesLower = lowerCount < static_cast<size_t>(std::popcount(upper));
 
 		const size_t newSlot = relocatesLower ? lowerCount : 0;
-		const size_t newOrdinal = relocatesLower ? ordinal : ordinal + 1;
 		Block* part = newBlockHolding(newSlot, std::forward<Args>(args)...);
 		relocateInto(*part, relocatesLower ? 0 : 1, block, relocatesLower ? lower : upper);
-		insertBlockAt(newOrdinal, part);
-		assertOccupancyMatchesSize();
-		return { this, newOrdinal, newSlot };
+		const size_t partNumber = insertBlockBefore(relocatesLower ? blockNumber : blockNumber + 1, part);
+		assertInvariants();
+		return { this, partNumber, newSlot };
 	}
 
-	void assertOccupancyMatchesSize() const noexcept
+	void assertInvariants() const noexcept
 	{
 #ifndef NDEBUG
 		size_t liveCount = 0;
-		for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)
-			liveCount += static_cast<size_t>(std::popcount(blockAt(ordinal).mask));
+		for (size_t number = _firstBlock; number != _endBlock; ++number)
+			liveCount += static_cast<size_t>(std::popcount(blockAt(number).mask));
 
 		assert(liveCount == _size);
+		assert(_firstBlock == _endBlock || (blockAt(_firstBlock).mask != 0 && blockAt(_endBlock - 1).mask != 0));
 #endif
 	}
 
-	Block** _map = nullptr; // Ring of block pointers; capacity is a power of two
+	// Ring of block pointers; the capacity is a power of two.
+	// The blocks are numbered from _firstBlock to _endBlock - 1, in order, and block n is at _map[n % _mapCapacity]. A block keeps its
+	// number when others are added or released at the ends and when the map grows, so iterators hold it.
+	// The numbers can wrap around: compare two of them for equality or by their distance from a third, never with <.
+	Block** _map = nullptr;
 	size_t _mapCapacity = 0;
-	size_t _mapHead = 0;
-	size_t _blockCount = 0;
+	size_t _firstBlock = initialBlockNumber;
+	size_t _endBlock = initialBlockNumber;
 	// One retained block absorbs a queue oscillating across a block boundary; reserve() raises the limit.
 	static constexpr size_t defaultRetainedBlockLimit = 1;
 

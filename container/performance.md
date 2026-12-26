@@ -13,34 +13,34 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 
 | Case | `std::vector` | `std::deque` |
 |---|---|---|
-| push_back growth | 0.41-2.8 for `uint64_t`, 2.3-6.1 type-erased | 1.7-8.9 |
-| push_front growth | - | 1.3-8.3 |
-| Push and pop at opposite ends, up to 1000 elements | - | 0.68-1.05 |
-| Push and pop at opposite ends, from 10'000 | - | 1.3-3.3 |
-| Fill then drain, up to 1000 elements | - | 0.27-2.1 |
-| Fill then drain, from 10'000 | - | 1.4-3.0 |
-| Traversal by iterator | 0.09-0.29 for `uint64_t`, 0.24-1.5 for the others | 0.24-1.3 |
-| Traversal with `for_each` | 0.29-0.87 for `uint64_t`, 0.58-2.0 for the others | 0.72-2.9 |
-| By iterator, after removing 75% at random | 0.02-0.95 | 0.12-0.84 |
-| With `for_each`, after removing 75% at random | 0.11-1.2 | 0.43-1.6 |
-| Copy construction | 0.13-0.48 for `uint64_t`, 0.53-3.3 for the others | 1.6-18 |
-| Random indexed read, no gaps | 0.08-0.41 | 0.22-0.52 |
-| Insert at an index, 50 elements | 0.39-3.1 | 1.0-2.1 |
-| Insert at an index, 10'000 elements | 4.9-77 | 19-42 |
-| Doubling by inserts at an index, 1000 elements | 1.7-34 | 8.0-17 |
-| Erase at an index, 50 elements | 0.63-7.2 | 1.4-3.7 |
-| Erase at an index, 10'000 elements | 17-400 | 44-220 |
-| `remove_if` / `std::erase_if` of every 8th | 0.64-1.03 for `uint64_t`, 0.96-4.9 for the others | 1.1-5.3 |
-| `remove_if` / `std::erase_if` of a random half | 0.88-5.4 | 1.1-7.8 |
+| push_back growth | 0.37-2.5 for `uint64_t`, 2.4-5.8 type-erased | 1.7-9.7 |
+| push_front growth | - | 1.3-8.8 |
+| Push and pop at opposite ends, up to 1000 elements | - | 0.73-1.2 |
+| Push and pop at opposite ends, from 10'000 | - | 1.3-3.8 |
+| Fill then drain, up to 1000 elements | - | 0.25-2.5 |
+| Fill then drain, from 10'000 | - | 1.5-3.4 |
+| Traversal by iterator | 0.09-0.37 for `uint64_t`, 0.22-1.5 for the others | 0.23-1.3 |
+| Traversal with `for_each` | 0.22-0.93 for `uint64_t`, 0.68-2.1 for the others | 0.75-3.1 |
+| By iterator, after removing 75% at random | 0.02-0.94 | 0.13-0.79 |
+| With `for_each`, after removing 75% at random | 0.10-1.0 | 0.40-1.5 |
+| Copy construction | 0.15-0.50 for `uint64_t`, 0.60-2.7 for the others | 1.5-17 |
+| Random indexed read, no gaps | 0.14-0.44 | 0.34-0.76 |
+| Insert at an index, 50 elements | 0.36-2.8 | 1.1-1.8 |
+| Insert at an index, 10'000 elements | 4.0-63 | 18-34 |
+| Doubling by inserts at an index, 1000 elements | 1.4-32 | 7.4-15 |
+| Erase at an index, 50 elements | 0.62-6.0 | 1.4-3.1 |
+| Erase at an index, 10'000 elements | 13-326 | 43-159 |
+| Drain with `erase(begin())`, up to 100'000 elements | - | 1.1-2.5 |
+| `remove_if` / `std::erase_if` of every 8th | 0.60-0.96 for `uint64_t`, 1.0-4.4 for the others | 1.2-4.6 |
+| `remove_if` / `std::erase_if` of a random half | 0.84-5.6 | 1.0-7.0 |
 
-- The insertion and erasure rows were measured before "Constant-time positions without gaps", which made some of them slower up to 1000 elements.
-- Below 50 elements, against `std::deque`: growth from 1 to 16 elements is 1.3-11x faster, push and pop at opposite ends 0.53-0.95x. Traversal at 1 element is 0.32-0.50x by iterator, 0.35-0.63x with `for_each`.
+- Below 50 elements, against `std::deque`: growth from 1 to 16 elements is 1.4-5.2x faster, push and pop at opposite ends 0.51-1.1x. Traversal at 1 element is 0.36-0.53x by iterator, 0.41-0.68x with `for_each`.
 - Suits: edits in the middle of a large sequence, elements that are expensive to move, references that must stay valid.
 - Does not suit: data that is mostly read, above all small elements; indexed access, above all with gaps; traversal after heavy erasure. `for_each` narrows the gap, but does not close it for small elements.
-- "Erase every 8th in one pass" reads up to 1500x, but erases one element at a time: on the other containers `std::erase_if` is the fair comparison.
+- "Erase every 8th in one pass" reads up to 1600x, but erases one element at a time: on the other containers `std::erase_if` is the fair comparison.
 - clang-cl 22 with the same standard library (2026-12): the same picture, with these differences.
-  - `chunked_deque` runs 1.0-2.1x faster than under MSVC in pushes, pops and traversal, most for `payload64`.
-  - `std::deque` gains more in small queues: push and pop at opposite ends up to 1000 elements reads 0.30-0.99.
+  - `payload64` is pushed and popped 1.4-3.2x faster than under MSVC. Pushes, pops and traversal of the other types mostly run within 1.4x of it, either way.
+  - `std::deque` gains more in small queues: push and pop at opposite ends up to 1000 elements reads 0.26-1.1.
 - The leads over `std::deque` in growth and copying come from MSVC's small blocks. libstdc++ holds 512-byte nodes: on the Pi (2026-12, `std::deque` only) it leads for `uint64_t` - push_back growth 2.3-3x, copy construction 2.4-8.5x and traversal 1.7-2.8x faster.
 
 ### Improvements
@@ -118,6 +118,32 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 
   - Cost: with gaps, both the check and the count. From 4 to 1000 elements an indexed read is 0.55-1.17x on x86, mostly 1-2 ns slower, and 0.61-0.89x on the Pi, 3-10 ns. Up to 1000 elements, erasure at an index is 0.74-1.06x on x86 and 0.73-1.06x on the Pi, and insertion under clang-cl 0.57-1.08x.
   - Binary search by index in 16-byte elements without gaps, against `std::vector`, measured with a separate program: x86 1.7-2.7x its time from 1000 to 10'000'000 elements, Pi 1.3-1.9x up to 100'000 and 0.9x at 1'000'000.
+- **Permanent block numbers, end blocks never empty** (2026-12)
+  - Slow: an erasure left the end blocks it emptied in the map, and `begin()`, `front()`, `back()` and the lookup by index scanned past them. Taking the elements out with `erase(begin())` was quadratic, and a queue used that way never gave a block back until it was empty.
+  - Fix: `erase()` and `remove_if()` release those blocks at once, so nothing scans for the ends. Iterators hold a block number that stays the same when blocks are added or released at the front, which also makes them survive `push_front()` and `pop_front()`.
+  - A range spans the four element types and all sizes, unless the row names some:
+
+    | Case | x86, MSVC | x86, clang-cl 22 | Pi, GCC 14 | Pi, Clang 22 |
+    |---|---|---|---|---|
+    | Drain with `erase(begin())`, up to 1000 elements | 0.96-3.1 | 0.82-2.0 | 0.87-2.1 | 0.82-2.9 |
+    | Drain with `erase(begin())`, 10'000 | 3.2-24 | 3.5-15 | 3.6-27 | 3.2-30 |
+    | Drain with `erase(begin())`, 100'000 | 21-204 | 22-158 | 78-473 | 78-548 |
+    | Random indexed read, no gaps | 1.04-2.2 | 1.3-4.3 | 0.93-2.6 | 1.2-5.0 |
+    | Random indexed read with gaps, up to 1000 elements | 0.90-1.4 | 1.04-1.6 | 1.07-1.6 | 1.08-1.6 |
+    | push_front + pop_back | 0.91-1.4 | 0.81-1.2 | 1.0-1.4 | 0.99-1.8 |
+    | push_back + pop_front | 0.82-1.3 | 0.89-1.3 | 0.71-1.3 | 0.97-1.7 |
+    | Fill then drain | 1.00-1.5 | 0.67-1.3 | 0.96-1.2 | 1.0-1.7 |
+    | Random insert and erase (through `std::next`), from 10'000 | 1.09-1.2 | 0.83-1.1 | 1.2-1.3 | 1.03-1.1 |
+    | 90% of all other rows | 0.93-1.2 | 0.93-1.2 | 0.93-1.2 | 0.94-1.2 |
+
+  - The low end of push_back + pop_front under GCC is mostly noise in `uint64_t`: the same binary takes 11 to 17 ns per push and pop from one pass to the next, before the change too.
+  - Code placement, not the change: under clang-cl, `for_each` over `uint64_t` with gaps read 0.56-0.62x from 500 to 10'000 elements. The loop over the elements is the same 20 bytes in both builds, but starts at byte 32 of a cache line in the old one, and at byte 48 in the new one, so that it crosses into the next line.
+    - With padding ahead of it, the loop of either version takes 31-33 ns at 500 elements where it fits into one line, and 41-55 ns where it crosses. At 1000 elements: 63-69 and 86-164 ns, but for one position of the old loop.
+    - With `[[clang::code_align(64)]]` on the loop, the two versions are equally fast in the benchmark as well. `payload64` at 500 and 1000 elements had it the other way round: the old loop was the slow one.
+    - A loop this short needs the check before a difference between two builds is blamed on the code.
+  - Under MSVC, push_back growth of `uint64_t` reads 0.86-1.14x, while the push loop in a program of its own is as fast as before with 0 to 56 bytes of nop ahead of it.
+  - Gotcha: a removal has to test the mask it has just computed, not read it back from the block. The write to `_size` in between can alias the mask, so the compiler loads it again. Reading it back made push_back + pop_front on `uint64_t` 0.67-0.91x under Clang on the Pi, against 1.2-1.7x now.
+  - Gotcha: comparing two iterators has to start with the block number. A step over a gap computes the slot last, so a comparison that starts with the slot waits for it. Traversal with gaps up to 10'000 elements was 0.75-0.89x that way for `uint64_t` and `payload64` under Clang on the Pi, against 0.90-1.02x now. Hence also the first block number far from 0, the number of `end()`.
 
 ### Rejected
 
@@ -144,9 +170,10 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 ### Open leads
 
 - Pi, GCC 14: iterating over `std::function` elements after removing 75% at random runs up to 1.3x slower since the lookup, copy and `for_each` changes, up to 1000 elements. The iterator code is the same; x86 does not show it.
-- MSVC 19.52 on an i5-12600K: random insert and erase (through `std::next`, not `nth()`) from 10'000 elements up run 3-4% slower than with the hot members left to the inliner and a bound-checked iterator fast path, although the `std::advance` walk that dominates both cases is shorter now.
-  - Not code placement: 0-48 bytes of nop ahead of the loop move either build by 2-6% and keep the gap.
-  - Next step: VTune on the walk.
+- Pi, Clang 22, since the permanent block numbers: copy construction of `std::function` elements 0.74-0.77x from 50 to 10'000 elements, about 5 ns per element, although the copying loop has fewer instructions and branches than before. Traversal of `uint64_t` with gaps 0.90-0.92x up to 10'000 elements.
+- Slower since the permanent block numbers at single sizes, in every pass, not checked for code placement:
+  - Pi, GCC 14: traversal of `std::function` elements 0.69x at 10'000, push_back + pop_front of them 0.75x at 1'000'000.
+  - x86, clang-cl 22: fill then drain of `uint64_t` 0.67x at 50 elements and 0.86-0.88x at 4 and 16, level or faster from 500.
 
 ## flat_map and flat_set
 
