@@ -10,6 +10,7 @@ RESTORE_COMPILER_WARNINGS
 #include <array>
 #include <compare>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <iterator>
 #include <ranges>
@@ -69,6 +70,19 @@ namespace {
 	concept compiles_as_set = requires { typename std::integral_constant<std::size_t, static_flat_set{ Keys }.size()>; };
 	static_assert(compiles_as_set<std::array{ 2, 1, 3 }>);
 	static_assert(!compiles_as_set<std::array{ 2, 1, 3, 2 }>, "A key is listed twice");
+
+	// Constants that fit a type narrower than int need no cast
+	constexpr auto narrow = make_static_flat_map<uint16_t, uint8_t>({ { 0xFFFF, 255 }, { 1, 0 } });
+	static_assert(narrow.at(0xFFFF) == 255 && narrow.at(1) == 0);
+	template <int Key, int Value>
+	concept compiles_as_narrow_map = requires { make_static_flat_map<uint16_t, uint8_t>({ { Key, Value } }); };
+	static_assert(compiles_as_narrow_map<0xFFFF, 255>);
+	static_assert(!compiles_as_narrow_map<0x10000, 255> && !compiles_as_narrow_map<-1, 255> && !compiles_as_narrow_map<0xFFFF, 256>);
+
+	template <int... KeyAndValue>
+	concept compiles_as_entry = requires { typename std::integral_constant<std::size_t, make_static_flat_map<int, int>({ { KeyAndValue... } }).size()>; };
+	static_assert(compiles_as_entry<1, 2>);
+	static_assert(!compiles_as_entry<1>, "The entry has no value");
 
 	// Built in a function, and returned by a move
 	constexpr auto returned = [] {

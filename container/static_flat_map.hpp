@@ -47,6 +47,21 @@ namespace FlatContainerInternal {
 				throw std::invalid_argument("The same key is listed twice");
 	}
 
+	// Not a std::pair, which converts a constant such as 1 to a uint16_t with a warning and cuts one that is too large
+	// Here a constant that fits is accepted. One that doesn't fit fails the compilation, and so does an entry without a value
+	template <typename Key, typename Mapped>
+	struct static_map_entry
+	{
+		Key key;
+		Mapped value = []() -> Mapped { throw std::invalid_argument("An entry has no value"); }();
+	};
+
+	template <typename Key, typename Mapped, std::size_t N, std::size_t... Index>
+	[[nodiscard]] consteval std::array<std::pair<Key, Mapped>, N> pairs_of(const static_map_entry<Key, Mapped> (&entries)[N], std::index_sequence<Index...>)
+	{
+		return { { std::pair<Key, Mapped>(entries[Index].key, entries[Index].value)... } };
+	}
+
 } // namespace FlatContainerInternal
 
 // A read-only flat_map built at compile time: takes no memory from the heap and no time at startup
@@ -241,9 +256,9 @@ private:
 // The count of entries is deduced: make_static_flat_map<std::string_view, int>({ { "one", 1 }, { "two", 2 } })
 // Compare(), not {}: MSVC 14.44 can't parse the function otherwise
 template <typename Key, typename Mapped, typename Compare = std::less<>, std::size_t N>
-[[nodiscard]] consteval static_flat_map<Key, Mapped, N, Compare> make_static_flat_map(const std::pair<Key, Mapped> (&entries)[N], Compare compare = Compare())
+[[nodiscard]] consteval static_flat_map<Key, Mapped, N, Compare> make_static_flat_map(const FlatContainerInternal::static_map_entry<Key, Mapped> (&entries)[N], Compare compare = Compare())
 {
-	return static_flat_map<Key, Mapped, N, Compare>(std::to_array(entries), compare);
+	return static_flat_map<Key, Mapped, N, Compare>(FlatContainerInternal::pairs_of(entries, std::make_index_sequence<N>{}), compare);
 }
 
 template <typename Key, typename Compare = std::less<>, std::size_t N>
