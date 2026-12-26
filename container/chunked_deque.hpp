@@ -398,13 +398,15 @@ public:
 	[[nodiscard]] FORCE_INLINE T& back() noexcept { const auto [block, slot] = backPosition(); return blockAt(block).at(slot); }
 	[[nodiscard]] FORCE_INLINE const T& back() const noexcept { const auto [block, slot] = backPosition(); return blockAt(block).at(slot); }
 
-	// Linear in the block count, not constant: erasure leaves occupancy uneven, so the live elements of every
-	// block between the index and the nearer end of the sequence have to be counted.
+	// Constant in a container changed only by pushes and pops at its ends: there are no gaps between the elements.
+	// Linear in the block count with gaps, which insert(), erase() and remove_if() can lead to: the live elements of every block
+	// between the index and the nearer end of the sequence have to be counted.
+	// Empty blocks that erase() or remove_if() leaves at the ends are skipped one by one, with or without gaps.
 	[[nodiscard]] FORCE_INLINE T& operator[](size_t index) noexcept { const auto [block, slot] = positionAt(index); return blockAt(block).at(slot); }
 	[[nodiscard]] FORCE_INLINE const T& operator[](size_t index) const noexcept { const auto [block, slot] = positionAt(index); return blockAt(block).at(slot); }
 
 	// The iterator to the element at index; end() for index == size().
-	// Linear in the block count like operator[], where std::next(begin(), index) steps through every element before it.
+	// As fast as operator[], where std::next(begin(), index) steps through every element before it.
 	[[nodiscard]] FORCE_INLINE iterator nth(size_t index) noexcept
 	{
 		const auto [block, slot] = positionAtOrEnd(index);
@@ -675,10 +677,18 @@ private:
 		return { endOrdinal, 0 };
 	}
 
-	// Counts from whichever end of the sequence is nearer to index
+	// With gaps, counts from whichever end of the sequence is nearer to index
 	[[nodiscard]] FORCE_INLINE std::pair<size_t, size_t> positionAt(size_t index) const noexcept
 	{
 		assert(index < _size);
+		const auto [frontBlock, frontSlot] = frontPosition();
+		const auto [backBlock, backSlot] = backPosition();
+		// Slots numbered through all blocks
+		const size_t firstSlot = frontBlock * BlockSize + frontSlot;
+		const size_t lastSlot = backBlock * BlockSize + backSlot;
+		if (lastSlot - firstSlot + 1 == _size) // No gaps: every slot between the first and the last element is live
+			return { (firstSlot + index) / BlockSize, (firstSlot + index) % BlockSize };
+
 		if (index < _size / 2)
 		{
 			for (size_t ordinal = 0; ordinal < _blockCount; ++ordinal)

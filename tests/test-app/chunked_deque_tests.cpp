@@ -229,7 +229,7 @@ namespace {
 			{
 				REQUIRE(subject.front() == oracle.front());
 				REQUIRE(subject.back() == oracle.back());
-				// operator[] counts from the nearer end: the first and the last index each take one direction
+				// With gaps, operator[] counts from the nearer end: the first and the last index each take one direction
 				for (const size_t index : { size_t{ 0 }, oracle.size() - 1, randomCheckIndex(oracle.size()) })
 					REQUIRE(subject[index] == oracleAt(index));
 			}
@@ -1010,6 +1010,67 @@ TEST_CASE("chunked_deque - lookup in a block whose live slots start and end anyw
 
 	checkEveryRun(std::integral_constant<size_t, 5>{});
 	checkEveryRun(std::integral_constant<size_t, 64>{});
+}
+
+TEST_CASE("chunked_deque - lookup across blocks without gaps and with a gap anywhere", "[chunked_deque]")
+{
+	// Four blocks, less the given number of elements popped from each end. BlockSize pops leave an empty block at that end.
+	const auto makeDeque = []<size_t BlockSize>(std::integral_constant<size_t, BlockSize>, size_t missingAtFront, size_t missingAtBack) {
+		chunked_deque<int, BlockSize> deque;
+		for (size_t i = 0; i < 4 * BlockSize; ++i)
+			deque.push_back(static_cast<int>(i));
+		for (size_t i = 0; i < missingAtFront; ++i)
+			deque.pop_front();
+		for (size_t i = 0; i < missingAtBack; ++i)
+			deque.pop_back();
+		return deque;
+	};
+
+	const auto checkEveryIndex = [](const auto& deque) {
+		std::vector<int> indexed;
+		for (size_t i = 0; i < deque.size(); ++i)
+		{
+			indexed.push_back(deque[i]);
+			REQUIRE(*deque.nth(i) == indexed.back());
+		}
+
+		REQUIRE(indexed == contents(deque));
+	};
+
+	const auto checkEveryGap = [&]<size_t BlockSize>(std::integral_constant<size_t, BlockSize> blockSize) {
+		for (size_t missingAtFront = 0; missingAtFront <= BlockSize; ++missingAtFront)
+		{
+			for (size_t missingAtBack = 0; missingAtBack <= BlockSize; ++missingAtBack)
+			{
+				const auto withoutGaps = makeDeque(blockSize, missingAtFront, missingAtBack);
+				checkEveryIndex(withoutGaps);
+
+				for (size_t erasedIndex = 0; erasedIndex < withoutGaps.size(); ++erasedIndex)
+				{
+					auto deque = makeDeque(blockSize, missingAtFront, missingAtBack);
+					deque.erase(deque.nth(erasedIndex));
+					checkEveryIndex(deque);
+				}
+			}
+		}
+	};
+
+	checkEveryGap(std::integral_constant<size_t, 1>{});
+	checkEveryGap(std::integral_constant<size_t, 2>{});
+	checkEveryGap(std::integral_constant<size_t, 5>{});
+
+	// Every gap would take minutes with the default block size
+	const std::integral_constant<size_t, 64> defaultBlockSize;
+	for (const size_t missingAtFront : { size_t{ 0 }, size_t{ 1 }, size_t{ 63 }, size_t{ 64 } })
+	{
+		for (const size_t missingAtBack : { size_t{ 0 }, size_t{ 1 }, size_t{ 63 }, size_t{ 64 } })
+		{
+			auto deque = makeDeque(defaultBlockSize, missingAtFront, missingAtBack);
+			checkEveryIndex(deque);
+			deque.erase(deque.nth(deque.size() / 2));
+			checkEveryIndex(deque);
+		}
+	}
 }
 
 TEST_CASE("chunked_deque - for_each", "[chunked_deque]")

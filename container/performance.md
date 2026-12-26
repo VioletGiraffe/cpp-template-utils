@@ -24,8 +24,7 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 | By iterator, after removing 75% at random | 0.02-0.95 | 0.12-0.84 |
 | With `for_each`, after removing 75% at random | 0.11-1.2 | 0.43-1.6 |
 | Copy construction | 0.13-0.48 for `uint64_t`, 0.53-3.3 for the others | 1.6-18 |
-| Random indexed read, 50 elements | 0.10-0.33 | 0.26-0.34 |
-| Random indexed read, 10'000 elements | 0.01-0.04 | 0.02-0.04 |
+| Random indexed read, no gaps | 0.08-0.41 | 0.22-0.52 |
 | Insert at an index, 50 elements | 0.39-3.1 | 1.0-2.1 |
 | Insert at an index, 10'000 elements | 4.9-77 | 19-42 |
 | Doubling by inserts at an index, 1000 elements | 1.7-34 | 8.0-17 |
@@ -34,9 +33,10 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 | `remove_if` / `std::erase_if` of every 8th | 0.64-1.03 for `uint64_t`, 0.96-4.9 for the others | 1.1-5.3 |
 | `remove_if` / `std::erase_if` of a random half | 0.88-5.4 | 1.1-7.8 |
 
+- The insertion and erasure rows were measured before "Constant-time positions without gaps", which made some of them slower up to 1000 elements.
 - Below 50 elements, against `std::deque`: growth from 1 to 16 elements is 1.3-11x faster, push and pop at opposite ends 0.53-0.95x. Traversal at 1 element is 0.32-0.50x by iterator, 0.35-0.63x with `for_each`.
 - Suits: edits in the middle of a large sequence, elements that are expensive to move, references that must stay valid.
-- Does not suit: data that is mostly read, above all small elements, indexed access, and traversal after heavy erasure. `for_each` narrows the gap, but does not close it for small elements.
+- Does not suit: data that is mostly read, above all small elements; indexed access, above all with gaps; traversal after heavy erasure. `for_each` narrows the gap, but does not close it for small elements.
 - "Erase every 8th in one pass" reads up to 1500x, but erases one element at a time: on the other containers `std::erase_if` is the fair comparison.
 - clang-cl 22 with the same standard library (2026-12): the same picture, with these differences.
   - `chunked_deque` runs 1.0-2.1x faster than under MSVC in pushes, pops and traversal, most for `payload64`.
@@ -102,6 +102,22 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
   - x86, doubling the container by insertions: 1.5-2.7x at 16 and 50 elements, 2.2-6.2x at 500 and 1000, 6.0-13x at 10'000.
   - Rejected: no limit on the shifted elements. `std::function` at 50 elements fell to 0.35-0.55x.
   - Rejected: a limit of an eighth of a block. Doubling 10'000 `string100` or `std::function` elements gained 3.9-5.3x, against 5.9-8.2x with a quarter.
+- **Constant-time positions without gaps** (2026-12)
+  - Slow: `operator[]` and `nth()` counted elements block by block even when no erasure had left a gap.
+  - Fix: if the slots from the first element to the last are exactly as many as the elements, the position is computed. Otherwise the blocks are counted as before.
+  - Indexed read without gaps, over the state before, MSVC and clang-cl on x86, GCC 14 and Clang 22 on the Pi:
+
+    | Elements | x86 | Pi |
+    |---|---|---|
+    | 1 and 4 | 0.99-1.16 | 0.86-1.24 |
+    | 16 and 50 | 1.0-1.6 | 0.89-1.14 |
+    | 500 and 1000 | 1.3-2.4 | 1.1-2.6 |
+    | 10'000 | 8.5-12 | 8.8-15 |
+    | 100'000 | 97-145 | 149-315 |
+    | 1'000'000 | 1250-3350 | 2800-8350 |
+
+  - Cost: with gaps, both the check and the count. From 4 to 1000 elements an indexed read is 0.55-1.17x on x86, mostly 1-2 ns slower, and 0.61-0.89x on the Pi, 3-10 ns. Up to 1000 elements, erasure at an index is 0.74-1.06x on x86 and 0.73-1.06x on the Pi, and insertion under clang-cl 0.57-1.08x.
+  - Binary search by index in 16-byte elements without gaps, against `std::vector`, measured with a separate program: x86 1.7-2.7x its time from 1000 to 10'000'000 elements, Pi 1.3-1.9x up to 100'000 and 0.9x at 1'000'000.
 
 ### Rejected
 

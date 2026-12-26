@@ -386,9 +386,18 @@ void benchmarkCopyConstruction()
 	}
 }
 
-// chunked_deque counts live elements through the blocks to reach an index, the others compute it.
 template <typename Container>
-void benchmarkRandomIndexedRead()
+[[nodiscard]] auto iteratorAt(const Container& container, size_t index)
+{
+	if constexpr (isChunkedDeque<Container>)
+		return container.nth(index);
+	else
+		return container.cbegin() + static_cast<ptrdiff_t>(index);
+}
+
+// WithGaps erases one element from the middle: chunked_deque then counts live elements through the blocks to reach an index.
+template <typename Container, bool WithGaps>
+void benchmarkIndexedRead()
 {
 	for (const size_t elementCount : elementCounts)
 	{
@@ -396,6 +405,11 @@ void benchmarkRandomIndexedRead()
 		{
 			Container container;
 			fill(container, elementCount);
+			if constexpr (WithGaps)
+			{
+				container.push_back(makeValue<typename Container::value_type>(elementCount));
+				container.erase(iteratorAt(container, (elementCount + 1) / 2));
+			}
 			const std::vector<size_t> positions = randomPositions(positionedOperationCount(elementCount), 0, elementCount);
 
 			meter.measure([&container, &positions] {
@@ -409,14 +423,8 @@ void benchmarkRandomIndexedRead()
 	}
 }
 
-template <typename Container>
-[[nodiscard]] auto iteratorAt(const Container& container, size_t index)
-{
-	if constexpr (isChunkedDeque<Container>)
-		return container.nth(index);
-	else
-		return container.cbegin() + static_cast<ptrdiff_t>(index);
-}
+template <typename Container> void benchmarkRandomIndexedRead() { benchmarkIndexedRead<Container, false>(); }
+template <typename Container> void benchmarkIndexedReadWithGaps() { benchmarkIndexedRead<Container, true>(); }
 
 template <typename Container>
 [[nodiscard]] auto iteratorByWalkTo(const Container& container, size_t index)
@@ -650,6 +658,12 @@ TEST_CASE("Benchmark - copy construction", "[!benchmark]")
 TEST_CASE("Benchmark - random indexed read", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkRandomIndexedRead);
+}
+
+// The other containers have no gaps: they read as in the case above
+TEST_CASE("Benchmark - random indexed read with gaps", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkIndexedReadWithGaps);
 }
 
 TEST_CASE("Benchmark - insert at index", "[!benchmark]")
