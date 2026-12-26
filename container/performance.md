@@ -13,31 +13,34 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
 
 | Case | `std::vector` | `std::deque` |
 |---|---|---|
-| push_back growth | 0.37-2.5 for `uint64_t`, 2.4-5.8 type-erased | 1.7-9.7 |
-| push_front growth | - | 1.3-8.8 |
-| Push and pop at opposite ends, up to 1000 elements | - | 0.73-1.2 |
-| Push and pop at opposite ends, from 10'000 | - | 1.3-3.8 |
-| Fill then drain, up to 1000 elements | - | 0.25-2.5 |
+| push_back growth | 0.39-2.4 for `uint64_t`, 2.4-6.5 type-erased | 1.7-12 |
+| push_front growth | - | 1.3-11 |
+| Push and pop at opposite ends, up to 1000 elements | - | 0.72-1.2 |
+| Push and pop at opposite ends, from 10'000 | - | 1.3-3.5 |
+| Fill then drain, up to 1000 elements | - | 0.28-2.4 |
 | Fill then drain, from 10'000 | - | 1.5-3.4 |
-| Traversal by iterator | 0.09-0.37 for `uint64_t`, 0.22-1.5 for the others | 0.23-1.3 |
-| Traversal with `for_each` | 0.22-0.93 for `uint64_t`, 0.68-2.1 for the others | 0.75-3.1 |
-| By iterator, after removing 75% at random | 0.02-0.94 | 0.13-0.79 |
-| With `for_each`, after removing 75% at random | 0.10-1.0 | 0.40-1.5 |
-| Copy construction | 0.15-0.50 for `uint64_t`, 0.60-2.7 for the others | 1.5-17 |
-| Random indexed read, no gaps | 0.14-0.44 | 0.34-0.76 |
-| Insert at an index, 50 elements | 0.36-2.8 | 1.1-1.8 |
-| Insert at an index, 10'000 elements | 4.0-63 | 18-34 |
-| Doubling by inserts at an index, 1000 elements | 1.4-32 | 7.4-15 |
-| Erase at an index, 50 elements | 0.62-6.0 | 1.4-3.1 |
-| Erase at an index, 10'000 elements | 13-326 | 43-159 |
-| Drain with `erase(begin())`, up to 100'000 elements | - | 1.1-2.5 |
-| `remove_if` / `std::erase_if` of every 8th | 0.60-0.96 for `uint64_t`, 1.0-4.4 for the others | 1.2-4.6 |
-| `remove_if` / `std::erase_if` of a random half | 0.84-5.6 | 1.0-7.0 |
+| Traversal by iterator | 0.11-0.35 for `uint64_t`, 0.23-1.7 for the others | 0.26-1.3 |
+| Traversal with `for_each` | 0.28-0.93 for `uint64_t`, 0.61-2.1 for the others | 0.78-3.1 |
+| By iterator, after removing 75% at random | 0.02-0.80 | 0.11-0.73 |
+| By iterator, after removing 75% regularly | 0.03-0.82 | 0.15-0.77 |
+| With `for_each`, after removing 75% at random | 0.11-0.84 | 0.31-0.96 |
+| With `for_each`, after removing 75% regularly | 0.14-1.0 | 0.36-1.7 |
+| Copy construction | 0.14-0.49 for `uint64_t`, 0.53-2.7 for the others | 1.5-17 |
+| Random indexed read, no gaps | 0.20-1.7 | 0.34-2.7 |
+| Insert at an index, 50 elements | 0.49-1.7 | 1.1-1.7 |
+| Insert at an index, 10'000 elements | 2.6-42 | 12-28 |
+| Doubling by inserts at an index, 1000 elements | 1.3-24 | 6.3-14 |
+| Erase at an index, 50 elements | 0.73-2.9 | 1.1-2.1 |
+| Erase at an index, 10'000 elements | 4.1-140 | 22-84 |
+| Drain with `erase(begin())`, up to 100'000 elements | - | 1.0-2.7 |
+| `remove_if` / `std::erase_if` of every 8th | 0.60-0.97 for `uint64_t`, 1.0-4.6 for the others | 1.2-4.7 |
+| `remove_if` / `std::erase_if` of a random half | 1.8-6.0 | 2.1-8.0 |
 
-- Below 50 elements, against `std::deque`: growth from 1 to 16 elements is 1.4-5.2x faster, push and pop at opposite ends 0.51-1.1x. Traversal at 1 element is 0.36-0.53x by iterator, 0.41-0.68x with `for_each`.
+- The random data is new for every run: the worst case for the CPU's branch prediction. Real data should lie between the random and the regular rows. Figures from before 2026-12-26 repeated the data, see "Code placement of the hot loops".
+- Below 50 elements, against `std::deque`: growth from 1 to 16 elements is 1.4-4.9x faster, push and pop at opposite ends 0.51-1.1x. Traversal at 1 element is 0.34-0.57x by iterator, 0.38-0.66x with `for_each`.
 - Suits: edits in the middle of a large sequence, elements that are expensive to move, references that must stay valid.
 - Does not suit: data that is mostly read, above all small elements; indexed access, above all with gaps; traversal after heavy erasure. `for_each` narrows the gap, but does not close it for small elements.
-- "Erase every 8th in one pass" reads up to 1600x, but erases one element at a time: on the other containers `std::erase_if` is the fair comparison.
+- "Erase every 8th in one pass" reads up to 1500x, but erases one element at a time: on the other containers `std::erase_if` is the fair comparison.
 - clang-cl 22 with the same standard library (2026-12): the same picture, with these differences.
   - `payload64` is pushed and popped 1.4-3.2x faster than under MSVC. Pushes, pops and traversal of the other types mostly run within 1.4x of it, either way.
   - `std::deque` gains more in small queues: push and pop at opposite ends up to 1000 elements reads 0.26-1.1.
@@ -154,9 +157,19 @@ Each loop at 16 positions, 4 bytes apart, within a cache line (2026-12), measure
 | `operator[]` with a gap, counting elements by block | 1.08 | 1.00 |
 | `operator[]` with many gaps | 1.02-1.07 | 1.00-1.08 |
 
-- The 1.8x of `for_each` with gaps is most likely branch prediction. The benchmark passes over the same container again and again, and at some addresses the CPU learns where the loop ends in each block.
+- The 1.8x of `for_each` with gaps is most likely branch prediction. The program passes over the same container again and again, and at some addresses the CPU learns where the loop ends in each block.
   - `uint64_t`, a quarter of 1000 elements left, by position: 69-124 ns for one container over and over, 68-86 ns with the same number of elements in every block, 235-260 ns with another container on every pass.
-  - So the benchmark measures a learned pattern at 1000 elements: fresh data takes about 3.5x as long as the fast positions, at any address. Presumably the same from 500 to 10'000 elements, where the position matters too.
+  - The 235-260 ns include cache misses: that case took 512 containers in turn, 4 MB. A separate program with the same number of containers for both kinds of gaps, 1000 elements of `uint64_t` (ns per container, the fastest of 58 rounds, clang-cl 22 on the i5-12600K; a range spans two runs of the program):
+
+    | Containers in turn | `for_each`, random gaps | Regular gaps | Iterating, random gaps | Regular gaps |
+    |---|---|---|---|---|
+    | 1 | 131 | 84 | 312-313 | 399-527 |
+    | 128 (1 MB, within the L2 cache) | 188 | 98-100 | 835-897 | 401-460 |
+    | 512 (4 MB) | 248-256 | 152-159 | 911-976 | 437-658 |
+
+  - So gaps that the CPU cannot predict cost 1.9x in `for_each` and about 2x in iterating. When they are repeated, the CPU learns the gaps of up to about 500 blocks, and in part up to about 2000. On the Pi, random gaps cost 1.2x and 1.6x, with 64 containers in turn (512 KB, half its L2 cache).
+  - The benchmark took one container over and over until 2026-12-26, so its figures for traversal and `for_each` after a removal at random, up to 10'000 elements, measured a learned pattern. Since then it takes up to 1 MB of containers in turn, and new random positions and matches for every run.
+  - In the benchmark under MSVC, random gaps in `uint64_t` elements take 1.4-2.4x the time of regular ones by iterator, 1.2-2.3x with `for_each`. The other types: 0.6-1.7x.
 - Before blaming a change for a slowdown in a loop this short: compare the machine code of the loop, move it with padding, and repeat with fresh data on every pass.
 - Rejected: `[[clang::code_align(64)]]` on that loop. It evens out the benchmark but for one position, which is 2x slower, also with the same number of elements in every block. With another container on every pass it changes nothing: 239-248 ns.
 - `for_each` without gaps has the attribute (`ALIGN_LOOP`): on `uint64_t`, the slowest position is then within 1-2% of the fastest, against 6-8% without it.
@@ -190,6 +203,7 @@ Each loop at 16 positions, 4 bytes apart, within a cache line (2026-12), measure
 
 - Pi, GCC 14: iterating over `std::function` elements after removing 75% at random runs up to 1.3x slower since the lookup, copy and `for_each` changes, up to 1000 elements. The iterator code is the same; x86 does not show it.
 - Pi, Clang 22, since the permanent block numbers: copy construction of `std::function` elements 0.74-0.77x from 50 to 10'000 elements, about 5 ns per element, although the copying loop has fewer instructions and branches than before. Traversal of `uint64_t` with gaps 0.90-0.92x up to 10'000 elements.
+- MSVC: iterating over `payload64` with regular gaps takes longer than with random ones, 1.3-1.6x from 16 to 10'000 elements.
 - Slower since the permanent block numbers at single sizes, in every pass, not checked for code placement:
   - Pi, GCC 14: traversal of `std::function` elements 0.69x at 10'000, push_back + pop_front of them 0.75x at 1'000'000.
   - x86, clang-cl 22: fill then drain of `uint64_t` 0.67x at 50 elements and 0.86-0.88x at 4 and 16, level or faster from 500.
@@ -482,8 +496,8 @@ GCC 14.2 at `-O3` in a virtual machine with Ubuntu 24.04 on an i5-12600KF, limit
 - Measure a present and an absent key, small and large maps, MSVC and clang-cl on x86, GCC at `-O3` on x86-64, GCC and Clang at `-O3` on ARM64. Variants have won under one compiler and lost by 2-5x under another.
 - A variant is worth having when it is not slower than the search in use, beyond the noise, for any kind of key it would serve.
 - Code placement matters little (2026-12). The slowest of 16 positions within a cache line over the fastest, with `tests/codegen/loop_placement.cpp`:
-  - `find()` and `lower_bound()` on `int`: at most 1.03 with clang-cl 22 on the i5-12600K, 1.02 with Clang 22 on the Pi. `find()` on strings: 1.14 and 1.05.
-  - `erase_if()` and `insert_sorted()` on `int`, Pi only: 1.01, and 1.01-1.13. In one of two builds, `insert_sorted()` had one slow position in every run, so the address beyond the cache line matters too. Not measured on x86.
+  - `find()` and `lower_bound()` on `int`: at most 1.03 with clang-cl 22 on the i5-12600K, 1.02 with Clang 22 on the Pi. `find()` on strings: 1.14-1.33 and 1.05.
+  - `erase_if()` on `int`: 1.00 on the i5-12600K, 1.01 on the Pi. `insert_sorted()` on `int`: 1.01-1.02 and 1.01-1.13. In one of two builds on the Pi, `insert_sorted()` had one slow position in every run, so the address beyond the cache line matters too.
 - `tests/test-app/flat_map_tests.cpp` checks which search each kind of key gets, and `find()`, `contains()` and `lower_bound()` for every place in maps of various sizes up to 1000 entries.
 
 ### Open leads

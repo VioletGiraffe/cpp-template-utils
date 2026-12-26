@@ -14,6 +14,7 @@ RESTORE_COMPILER_WARNINGS
 #include <functional>
 #include <iterator>
 #include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +32,12 @@ RESTORE_COMPILER_WARNINGS
 //   function  - one block per element; a std::function with its target stored inline, so a move is an indirect call under MSVC and libc++
 // libstdc++'s std::deque holds 512-byte nodes instead, which makes it a far stronger opponent for the small types.
 //
-// Random positions are drawn outside every measured region: these cases measure the container, not the RNG.
+// Random positions and matches differ from run to run: the CPU learns the branches of a run that is repeated, and the figure then depends on
+// how much it managed to learn. Random data is the worst case for it, the cases with a regular pattern are the best case.
+// The cases without either have no branch that depends on the data.
+// Random data is drawn outside every measured region: these cases measure the container, not the RNG.
+// It is drawn once per case, outside the BENCHMARK_ADVANCED body, which Catch2 calls for every sample. A sample can be as short as one run,
+// so each sample goes on in the data where the last one stopped: starting over, all samples would repeat the same few runs.
 //
 // Run as `tests -# "[#chunked_deque_benchmarks]" --benchmark-samples 15 --benchmark-no-analysis -r fastest`: about 80 seconds.
 // The warmup time defaults to 1 ms, see main.cpp.
@@ -159,14 +165,54 @@ void removeIf(Container& container, Pred pred)
 		std::erase_if(container, pred);
 }
 
-[[nodiscard]] std::vector<size_t> randomPositions(size_t count, size_t lowest, size_t pastHighest)
+// Random positions, different ones for every run of the measured lambda until about 16'000 are used: presumably too many for the CPU to learn
+class randomPositions
 {
-	std::mt19937 rng{ 20260829u };
-	std::vector<size_t> positions(count);
-	for (size_t& position : positions)
-		position = lowest + static_cast<size_t>(rng() % (pastHighest - lowest));
+public:
+	randomPositions(size_t countPerRun, size_t lowest, size_t pastHighest) : _countPerRun{ countPerRun }
+	{
+		constexpr size_t distinctPositionCount = 16'384;
+		const size_t runCount = (distinctPositionCount + countPerRun - 1) / countPerRun;
+		const size_t range = pastHighest - lowest;
+		std::mt19937 rng{ 20260829u };
 
-	return positions;
+		_positions.reserve(runCount * countPerRun);
+		for (size_t run = 0; run < runCount; ++run)
+		{
+			// Spread evenly over the range, then shuffled: every run does about the same work. With independent positions, a few runs per
+			// sample would differ by several percent, and a report of the fastest samples would pick the ones with the least work.
+			for (size_t i = 0; i < countPerRun; ++i)
+				_positions.push_back(lowest + (i * range + static_cast<size_t>(rng() % range)) / countPerRun);
+
+			std::shuffle(_positions.end() - static_cast<ptrdiff_t>(countPerRun), _positions.end(), rng);
+		}
+	}
+
+	[[nodiscard]] std::span<const size_t> ofNextRun() noexcept
+	{
+		const std::span<const size_t> positions{ _positions.data() + _next, _countPerRun };
+		_next += _countPerRun;
+		if (_next == _positions.size())
+			_next = 0;
+
+		return positions;
+	}
+
+private:
+	std::vector<size_t> _positions;
+	size_t _countPerRun;
+	size_t _next = 0;
+};
+
+// How many containers the cases with gaps take in turn, so that the CPU cannot learn the gaps: that takes about 2000 blocks of
+// chunked_deque on an i5-12600K. No more than 1 MB of elements, the strings' buffers aside: beyond its L2 cache (1.25 MB), a case would
+// measure the cache misses. For the types over 8 bytes that leaves fewer blocks, which the CPU can learn in part.
+template <typename T>
+[[nodiscard]] size_t containerCountForGaps(size_t elementCount) noexcept
+{
+	constexpr size_t blockSize = 64;
+	const size_t blockCount = (elementCount + blockSize - 1) / blockSize;
+	return std::max<size_t>(1, 1024 * 1024 / (blockCount * blockSize * sizeof(T)));
 }
 
 template <typename Container>
@@ -311,32 +357,48 @@ void benchmarkSum()
 	}
 }
 
-// The label is the size before three quarters of the elements are removed at random: chunked_deque steps over the gaps,
-// the others close them.
-template <typename Container, auto sumOf>
+enum class Gaps {
+	Random, // Three of four elements removed at random: the worst case for the branch prediction
+	Regular // Three of every four elements removed: the same gaps in every block, the best case
+};
+
+// The label is the size before three quarters of the elements are removed: chunked_deque steps over the gaps, the others close them.
+// Compare the two kinds of gaps at one size: both take as many containers in turn, so only the prediction differs.
+template <typename Container, auto sumOf, Gaps gaps>
 void benchmarkSparseSum()
 {
 	for (const size_t elementCount : elementCounts)
 	{
-		if (elementCount < 16) // The removal can leave fewer without any element
+		if (elementCount < 16) // The random removal leaves most of the smaller containers with one element or none
 			continue;
 
+		std::vector<Container> containers(containerCountForGaps<typename Container::value_type>(elementCount));
+		std::mt19937 rng{ 20260829u };
+		for (Container& container : containers)
+		{
+			fill(container, elementCount);
+			size_t index = 0;
+			removeIf(container, [&rng, &index](const auto&) { return (gaps == Gaps::Random ? rng() : index++) % 4 != 0; });
+		}
+
+		size_t next = 0;
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			Container container;
-			fill(container, elementCount);
-			std::mt19937 rng{ 20260829u };
-			removeIf(container, [&rng](const auto&) { return rng() % 4 != 0; });
-
-			meter.measure([&container] { return sumOf(container); });
+			meter.measure([&containers, &next] {
+				const Container& container = containers[next];
+				next = next + 1 == containers.size() ? 0 : next + 1;
+				return sumOf(container);
+			});
 		};
 	}
 }
 
 template <typename Container> void benchmarkTraversal() { benchmarkSum<Container, sumByIterating<Container>>(); }
 template <typename Container> void benchmarkForEach() { benchmarkSum<Container, sumByForEach<Container>>(); }
-template <typename Container> void benchmarkSparseTraversal() { benchmarkSparseSum<Container, sumByIterating<Container>>(); }
-template <typename Container> void benchmarkSparseForEach() { benchmarkSparseSum<Container, sumByForEach<Container>>(); }
+template <typename Container> void benchmarkTraversalRandomGaps() { benchmarkSparseSum<Container, sumByIterating<Container>, Gaps::Random>(); }
+template <typename Container> void benchmarkTraversalRegularGaps() { benchmarkSparseSum<Container, sumByIterating<Container>, Gaps::Regular>(); }
+template <typename Container> void benchmarkForEachRandomGaps() { benchmarkSparseSum<Container, sumByForEach<Container>, Gaps::Random>(); }
+template <typename Container> void benchmarkForEachRegularGaps() { benchmarkSparseSum<Container, sumByForEach<Container>, Gaps::Regular>(); }
 
 // A queue filled in one burst and drained in another. The container outlives the runs, so a fill reuses what the drain left allocated.
 template <typename Container>
@@ -401,6 +463,7 @@ void benchmarkIndexedRead()
 {
 	for (const size_t elementCount : elementCounts)
 	{
+		randomPositions positions{ positionedOperationCount(elementCount), 0, elementCount };
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			Container container;
@@ -410,11 +473,10 @@ void benchmarkIndexedRead()
 				container.push_back(makeValue<typename Container::value_type>(elementCount));
 				container.erase(iteratorAt(container, (elementCount + 1) / 2));
 			}
-			const std::vector<size_t> positions = randomPositions(positionedOperationCount(elementCount), 0, elementCount);
 
 			meter.measure([&container, &positions] {
 				uint64_t sum = 0;
-				for (const size_t position : positions)
+				for (const size_t position : positions.ofNextRun())
 					sum += valueOf(container[position]);
 
 				return sum;
@@ -441,16 +503,16 @@ void benchmarkInsert()
 		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForPositionedWork)
 			continue;
 
+		randomPositions positions{ positionedOperationCount(elementCount), 1, elementCount };
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			using T = typename Container::value_type;
 
-			const std::vector<size_t> positions = randomPositions(positionedOperationCount(elementCount), 1, elementCount);
 			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
 			meter.measure([&positions, &containers](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
-				for (const size_t position : positions)
+				for (const size_t position : positions.ofNextRun())
 					container.insert(iteratorTo(container, position), makeValue<T>(position));
 
 				return container.size();
@@ -468,16 +530,16 @@ void benchmarkDoublingByInserts()
 		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForDoubling<Container>)
 			continue;
 
+		randomPositions positions{ elementCount, 1, elementCount };
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			using T = typename Container::value_type;
 
-			const std::vector<size_t> positions = randomPositions(elementCount, 1, elementCount);
 			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
 			meter.measure([&positions, &containers](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
-				for (const size_t position : positions)
+				for (const size_t position : positions.ofNextRun())
 					container.insert(iteratorAt(container, position), makeValue<T>(position));
 
 				return container.size();
@@ -494,15 +556,15 @@ void benchmarkErase()
 		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForPositionedWork)
 			continue;
 
+		randomPositions positions{ positionedOperationCount(elementCount), 0, elementCount };
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			const std::vector<size_t> positions = randomPositions(positionedOperationCount(elementCount), 0, elementCount);
 			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
 			meter.measure([&positions, &containers](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
 				// The container shrinks as it goes, so a drawn position is folded into the current size.
-				for (const size_t position : positions)
+				for (const size_t position : positions.ofNextRun())
 					container.erase(iteratorTo(container, position % container.size()));
 
 				return container.size();
@@ -516,24 +578,51 @@ template <typename Container> void benchmarkEraseAtIndex() { benchmarkErase<Cont
 template <typename Container> void benchmarkInsertAfterWalk() { benchmarkInsert<Container, iteratorByWalkTo<Container>>(); }
 template <typename Container> void benchmarkEraseAfterWalk() { benchmarkErase<Container, iteratorByWalkTo<Container>>(); }
 
-template <typename Container>
-void benchmarkEraseEveryEighth()
+// The matches of the passes below. A call with the size of the containers draws them, outside the measured region. Every call of the result
+// returns the predicate over the element indexes of one more run.
+
+[[nodiscard]] auto everyEighth(size_t /*elementCount*/)
+{
+	return [] { return [](size_t index) { return index % 8 == 0; }; };
+}
+
+// One element in OneIn, at random, different ones for every run until about 262'000 elements are passed over
+template <unsigned OneIn>
+[[nodiscard]] auto randomMatches(size_t elementCount)
+{
+	constexpr size_t distinctStartCount = size_t{ 1 } << 18;
+	std::mt19937 rng{ 20260829u };
+	std::vector<uint8_t> flags(distinctStartCount + elementCount);
+	for (uint8_t& flag : flags)
+		flag = static_cast<uint8_t>(rng() % OneIn == 0);
+
+	return [flags = std::move(flags), elementCount, start = size_t{ 0 }]() mutable {
+		const uint8_t* const flagsOfRun = flags.data() + start;
+		start = (start + elementCount) % distinctStartCount;
+		return [flagsOfRun](size_t index) { return flagsOfRun[index] != 0; };
+	};
+}
+
+template <typename Container, auto matchesFor>
+void benchmarkErasePass()
 {
 	for (const size_t elementCount : elementCounts)
 	{
 		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForErasePass<Container>)
 			continue;
 
+		auto matchesOfNextRun = matchesFor(elementCount);
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
 
-			meter.measure([&containers](int run) {
+			meter.measure([&containers, &matchesOfNextRun](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
+				const auto isMatch = matchesOfNextRun();
 				size_t index = 0;
 				for (auto it = container.begin(); it != container.end(); ++index)
 				{
-					if (index % 8 == 0)
+					if (isMatch(index))
 						it = container.erase(it);
 					else
 						++it;
@@ -544,6 +633,9 @@ void benchmarkEraseEveryEighth()
 		};
 	}
 }
+
+template <typename Container> void benchmarkEraseEveryEighth() { benchmarkErasePass<Container, everyEighth>(); }
+template <typename Container> void benchmarkEraseRandomEighth() { benchmarkErasePass<Container, randomMatches<8>>(); }
 
 template <typename Container>
 void benchmarkDrainByErase()
@@ -559,16 +651,20 @@ void benchmarkDrainByErase()
 
 			meter.measure([&containers](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
+				// Reads every element: Clang removes the whole loop for std::deque<uint64_t> otherwise, and Catch2 then adds runs without end
+				uint64_t sum = 0;
 				while (!container.empty())
+				{
+					sum += valueOf(container.front());
 					container.erase(container.begin());
+				}
 
-				return container.size();
+				return sum;
 			});
 		};
 	}
 }
 
-// matchesFor(elementCount) returns the predicate over element indexes; it is called outside the measured region.
 template <typename Container, auto matchesFor>
 void benchmarkRemoveIf()
 {
@@ -577,40 +673,25 @@ void benchmarkRemoveIf()
 		if (elementCount < minElementCountForContainerPerRun || elementCount > maxElementCountForRemoveIf)
 			continue;
 
+		auto matchesOfNextRun = matchesFor(elementCount);
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			std::vector<Container> containers = filledContainerPerRun<Container>(meter, elementCount);
-			const auto matches = matchesFor(elementCount);
 
-			meter.measure([&containers, &matches](int run) {
+			meter.measure([&containers, &matchesOfNextRun](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
+				const auto isMatch = matchesOfNextRun();
 				size_t index = 0;
-				removeIf(container, [&index, &matches](const auto&) { return matches(index++); });
+				removeIf(container, [&index, isMatch](const auto&) { return isMatch(index++); });
 				return container.size();
 			});
 		};
 	}
 }
 
-[[nodiscard]] auto everyEighth(size_t /*elementCount*/)
-{
-	return [](size_t index) { return index % 8 == 0; };
-}
-
-// Every run repeats the same flags, which the CPU presumably learns up to 1'000 elements: a branch on them costs time from 10'000 up.
-[[nodiscard]] auto randomHalf(size_t elementCount)
-{
-	std::mt19937 rng{ 20260829u };
-	std::vector<uint8_t> flags(elementCount);
-	for (uint8_t& flag : flags)
-		flag = static_cast<uint8_t>(rng() & 1);
-
-	return [flags = std::move(flags)](size_t index) { return flags[index] != 0; };
-}
-
-// The idiomatic form of the pass above
+// The idiomatic form of the erasing passes above
 template <typename Container> void benchmarkRemoveIfEveryEighth() { benchmarkRemoveIf<Container, everyEighth>(); }
-template <typename Container> void benchmarkRemoveIfRandomHalf() { benchmarkRemoveIf<Container, randomHalf>(); }
+template <typename Container> void benchmarkRemoveIfRandomHalf() { benchmarkRemoveIf<Container, randomMatches<2>>(); }
 
 }
 
@@ -657,20 +738,31 @@ TEST_CASE("Benchmark - traversal from begin to end", "[!benchmark]")
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkTraversal);
 }
 
-TEST_CASE("Benchmark - traversal with gaps", "[!benchmark]")
+TEST_CASE("Benchmark - traversal with random gaps", "[!benchmark]")
 {
-	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkSparseTraversal);
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkTraversalRandomGaps);
 }
 
-// chunked_deque alone: the other containers have no for_each, compare with their rows of the two cases above
+// The other containers have no gaps: they read as in the case above
+TEST_CASE("Benchmark - traversal with regular gaps", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkTraversalRegularGaps);
+}
+
+// chunked_deque alone: the other containers have no for_each, compare with their rows of the traversal cases above
 TEST_CASE("Benchmark - for_each", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkForEach);
 }
 
-TEST_CASE("Benchmark - for_each with gaps", "[!benchmark]")
+TEST_CASE("Benchmark - for_each with random gaps", "[!benchmark]")
 {
-	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkSparseForEach);
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkForEachRandomGaps);
+}
+
+TEST_CASE("Benchmark - for_each with regular gaps", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(CHUNKED_DEQUE, benchmarkForEachRegularGaps);
 }
 
 TEST_CASE("Benchmark - copy construction", "[!benchmark]")
@@ -718,6 +810,11 @@ TEST_CASE("Benchmark - random erase", "[!benchmark]")
 TEST_CASE("Benchmark - erase every 8th in one pass", "[!benchmark]")
 {
 	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkEraseEveryEighth);
+}
+
+TEST_CASE("Benchmark - erase a random 8th in one pass", "[!benchmark]")
+{
+	RUN_FOR_EVERY_TYPE(DEQUES_AND_VECTOR, benchmarkEraseRandomEighth);
 }
 
 TEST_CASE("Benchmark - drain by erasing the first element", "[!benchmark]")
