@@ -137,13 +137,32 @@ A range spans the four element types, and the sizes from 50 to 1'000'000 unless 
     | 90% of all other rows | 0.93-1.2 | 0.93-1.2 | 0.93-1.2 | 0.94-1.2 |
 
   - The low end of push_back + pop_front under GCC is mostly noise in `uint64_t`: the same binary takes 11 to 17 ns per push and pop from one pass to the next, before the change too.
-  - Code placement, not the change: under clang-cl, `for_each` over `uint64_t` with gaps read 0.56-0.62x from 500 to 10'000 elements. The loop over the elements is the same 20 bytes in both builds, but starts at byte 32 of a cache line in the old one, and at byte 48 in the new one, so that it crosses into the next line.
-    - With padding ahead of it, the loop of either version takes 31-33 ns at 500 elements where it fits into one line, and 41-55 ns where it crosses. At 1000 elements: 63-69 and 86-164 ns, but for one position of the old loop.
-    - With `[[clang::code_align(64)]]` on the loop, the two versions are equally fast in the benchmark as well. `payload64` at 500 and 1000 elements had it the other way round: the old loop was the slow one.
-    - A loop this short needs the check before a difference between two builds is blamed on the code.
+  - Code placement, not the change: under clang-cl, `for_each` over `uint64_t` with gaps read 0.56-0.62x from 500 to 10'000 elements. The loop over the elements is the same 20 bytes in both builds, at another address. See "Code placement of the hot loops" below.
   - Under MSVC, push_back growth of `uint64_t` reads 0.86-1.14x, while the push loop in a program of its own is as fast as before with 0 to 56 bytes of nop ahead of it.
   - Gotcha: a removal has to test the mask it has just computed, not read it back from the block. The write to `_size` in between can alias the mask, so the compiler loads it again. Reading it back made push_back + pop_front on `uint64_t` 0.67-0.91x under Clang on the Pi, against 1.2-1.7x now.
   - Gotcha: comparing two iterators has to start with the block number. A step over a gap computes the slot last, so a comparison that starts with the slot waits for it. Traversal with gaps up to 10'000 elements was 0.75-0.89x that way for `uint64_t` and `payload64` under Clang on the Pi, against 0.90-1.02x now. Hence also the first block number far from 0, the number of `end()`.
+
+### Code placement of the hot loops
+
+Each loop at 16 positions, 4 bytes apart, within a cache line (2026-12), measured with an earlier version of `tests/codegen/loop_placement.cpp`: 1000 elements, or 100'000 for the counting loop. x86 is clang-cl 22 on the i5-12600K. The slowest position over the fastest:
+
+| Loop | x86 | Pi, Clang 22 |
+|---|---|---|
+| `for_each`, with gaps | 1.6-1.8 | 1.05-1.08 |
+| `for_each`, no gaps, without `ALIGN_LOOP` | 1.01-1.08 | 1.01-1.02 |
+| `remove_if`, testing the elements | `uint64_t` 1.00-1.01, `payload64` 1.22-1.25 | 1.01-1.07 |
+| `operator[]` with a gap, counting elements by block | 1.08 | 1.00 |
+| `operator[]` with many gaps | 1.02-1.07 | 1.00-1.08 |
+
+- The 1.8x of `for_each` with gaps is most likely branch prediction. The benchmark passes over the same container again and again, and at some addresses the CPU learns where the loop ends in each block.
+  - `uint64_t`, a quarter of 1000 elements left, by position: 69-124 ns for one container over and over, 68-86 ns with the same number of elements in every block, 235-260 ns with another container on every pass.
+  - So the benchmark measures a learned pattern at 1000 elements: fresh data takes about 3.5x as long as the fast positions, at any address. Presumably the same from 500 to 10'000 elements, where the position matters too.
+- Before blaming a change for a slowdown in a loop this short: compare the machine code of the loop, move it with padding, and repeat with fresh data on every pass.
+- Rejected: `[[clang::code_align(64)]]` on that loop. It evens out the benchmark but for one position, which is 2x slower, also with the same number of elements in every block. With another container on every pass it changes nothing: 239-248 ns.
+- `for_each` without gaps has the attribute (`ALIGN_LOOP`): on `uint64_t`, the slowest position is then within 1-2% of the fastest, against 6-8% without it.
+  - Clang aligns both the vectorized loop and the loop over the remaining elements, up to 63 bytes of padding each. It ignores the attribute at `/O1`.
+- On the remaining loops, the attribute does not change `operator[]`. It removes the slow position of `remove_if`, but may slow down the others: not applied.
+- Rejected: `/QIntel-jcc-erratum` under MSVC. It moves about as many `chunked_deque` rows down as up: 75 of 628 faster and 67 slower by 3% or more in every pass, geometric mean 0.999. Two runs without the flag differ in 35 and 34 rows. `flat_map` and `flat_set`: 80 of 638 faster and 20 slower, geometric mean 1.014. The i5-12600K does not have the erratum; not measured on a CPU that does.
 
 ### Rejected
 
@@ -462,6 +481,9 @@ GCC 14.2 at `-O3` in a virtual machine with Ubuntu 24.04 on an i5-12600KF, limit
 - The benchmark's "flat keys" cases compare the search in use with `std::lower_bound`, up to 10'000 entries. The experiments went up to 1'000'000, where some variants that won in small maps lost: add 100'000 and 1'000'000 to `elementCounts` and raise `maxElementCount` for such a run.
 - Measure a present and an absent key, small and large maps, MSVC and clang-cl on x86, GCC at `-O3` on x86-64, GCC and Clang at `-O3` on ARM64. Variants have won under one compiler and lost by 2-5x under another.
 - A variant is worth having when it is not slower than the search in use, beyond the noise, for any kind of key it would serve.
+- Code placement matters little (2026-12). The slowest of 16 positions within a cache line over the fastest, with `tests/codegen/loop_placement.cpp`:
+  - `find()` and `lower_bound()` on `int`: at most 1.03 with clang-cl 22 on the i5-12600K, 1.02 with Clang 22 on the Pi. `find()` on strings: 1.14 and 1.05.
+  - `erase_if()` and `insert_sorted()` on `int`, Pi only: 1.01, and 1.01-1.13. In one of two builds, `insert_sorted()` had one slow position in every run, so the address beyond the cache line matters too. Not measured on x86.
 - `tests/test-app/flat_map_tests.cpp` checks which search each kind of key gets, and `find()`, `contains()` and `lower_bound()` for every place in maps of various sizes up to 1000 entries.
 
 ### Open leads

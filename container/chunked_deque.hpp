@@ -769,7 +769,7 @@ private:
 		if (withoutLowestRun(mask) == 0)
 		{
 			auto* item = block.pointerTo(lowestSlot(mask));
-			for (auto* const end = block.pointerTo(highestSlot(mask)) + 1; item != end; ++item)
+			ALIGN_LOOP for (auto* const end = block.pointerTo(highestSlot(mask)) + 1; item != end; ++item)
 				func(*item);
 
 			return;

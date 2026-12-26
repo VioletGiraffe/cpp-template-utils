@@ -34,3 +34,12 @@
 #else
 #define UNPREDICTABLE(condition) (condition)
 #endif
+
+// ALIGN_LOOP for (...): the loop starts at a cache line, so that a change to the code before it doesn't move it within the line. Costs up to 63 bytes of padding
+// Clang 18 and newer on x86-64 only: MSVC and GCC have no such attribute
+// Helps few loops: measure one at several addresses first, see "Code placement of the hot loops" in container/performance.md
+#if defined __x86_64__ && __has_cpp_attribute(clang::code_align)
+#define ALIGN_LOOP [[clang::code_align(64)]]
+#else
+#define ALIGN_LOOP
+#endif
