@@ -21,6 +21,7 @@ RESTORE_COMPILER_WARNINGS
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,6 +35,10 @@ RESTORE_COMPILER_WARNINGS
 //
 // Keys are in random order everywhere, except where a case says otherwise: the branches of a search are hard to predict.
 // Random choices are made outside every measured region.
+// Every run takes other entries or other random indices than the one before. The CPU learns the branches of a run that is repeated: with one
+// set of entries over and over, some cases read up to 3.5x faster on an i5-12600K. The sets are made outside the BENCHMARK_ADVANCED body,
+// which Catch2 calls for every sample, and a sample can be as short as one run.
+// Two cases repeat their data: "small ranges at the end", whose branches don't depend on it, and "find in one of many", whose runs are too long to learn.
 // Consecutive lookups don't depend on each other, so the CPU overlaps them: the figures are throughput, not the latency of one lookup.
 //
 // Three groups of cases:
@@ -160,7 +165,8 @@ constexpr size_t bulkElementCounts[] = { 16, 128, 1'000, 10'000 };
 template <typename Container>
 constexpr size_t maxElementCount = isLinear<Container> ? 1'000 : 10'000;
 
-// Too many for the CPU to learn the branches of the whole sequence, at the larger sizes at least
+// Every run takes other random indices, until all of these sets are used
+constexpr size_t indexSetCount = 32;
 constexpr size_t lookupCount = 8192;
 constexpr size_t replacementCount = 1024;
 
@@ -262,14 +268,75 @@ template <typename Container>
 template <typename Container>
 [[nodiscard]] Container makeContainer(size_t elementCount) { return makeContainer<Container>(makeEntries<Container>(0, elementCount)); }
 
-[[nodiscard]] std::vector<uint32_t> randomIndices(size_t count, size_t pastHighest)
+// Hands out its items one after the other, and starts over after the last one
+template <typename T>
+class takenInTurn
+{
+public:
+	explicit takenInTurn(std::vector<T> items) : _items{ std::move(items) } {}
+
+	[[nodiscard]] const T& next() noexcept
+	{
+		const T& item = _items[_next];
+		_next = _next + 1 == _items.size() ? 0 : _next + 1;
+		return item;
+	}
+
+private:
+	std::vector<T> _items;
+	size_t _next = 0;
+};
+
+// How many entries all sets of a case have together
+template <typename Container>
+constexpr size_t entryCountOfSets = std::is_same_v<typename Container::key_type, std::string> ? 8'192 : 32'768;
+
+// makeSet(firstIndex) makes a set of the entries from that index on, indicesPerSet of them
+// The number of sets is a compromise: with fewer, the CPU learns their branches; with more, the reads miss the L2 cache (1.25 MB on an i5-12600K).
+// Under MSVC, the int sets take up to 0.4 MB as flat_map but 1.7 MB as std::map, the string sets 1.5-2.2 MB as either from 4 entries, twice that at 10'000.
+template <typename Container, typename MakeSet>
+[[nodiscard]] auto makeSetsInTurn(size_t indicesPerSet, MakeSet makeSet, size_t totalCount = entryCountOfSets<Container>)
+{
+	const size_t setCount = std::clamp<size_t>(totalCount / indicesPerSet, 2, 2'048);
+
+	std::vector<decltype(makeSet(size_t{ 0 }))> sets;
+	sets.reserve(setCount);
+	for (size_t i = 0; i < setCount; ++i)
+		sets.push_back(makeSet(i * indicesPerSet));
+
+	return takenInTurn{ std::move(sets) };
+}
+
+template <typename Container>
+[[nodiscard]] auto makeEntrySets(size_t elementCount)
+{
+	return makeSetsInTurn<Container>(elementCount, [elementCount](size_t firstIndex) { return makeEntries<Container>(firstIndex, elementCount); });
+}
+
+template <typename Container>
+[[nodiscard]] auto makeContainers(size_t elementCount, size_t totalCount = entryCountOfSets<Container>)
+{
+	return makeSetsInTurn<Container>(elementCount, [elementCount](size_t firstIndex) {
+		return makeContainer<Container>(makeEntries<Container>(firstIndex, elementCount));
+	}, totalCount);
+}
+
+// For the cases that read the containers themselves in the measured region. Half as many entries: the nodes of a std::map take several times
+// the memory of a flat_map, and would miss the L2 cache where the flat_map does not.
+template <typename Container>
+[[nodiscard]] auto makeContainersToRead(size_t elementCount) { return makeContainers<Container>(elementCount, entryCountOfSets<Container> / 2); }
+
+[[nodiscard]] takenInTurn<std::vector<uint32_t>> randomIndexSets(size_t countPerSet, size_t pastHighest)
 {
 	std::mt19937 rng{ 20261223u };
-	std::vector<uint32_t> indices(count);
-	for (uint32_t& index : indices)
-		index = static_cast<uint32_t>(rng() % pastHighest);
+	std::vector<std::vector<uint32_t>> sets(indexSetCount, std::vector<uint32_t>(countPerSet));
+	for (auto& set : sets)
+	{
+		for (uint32_t& index : set)
+			index = static_cast<uint32_t>(rng() % pastHighest);
+	}
 
-	return indices;
+	return takenInTurn{ std::move(sets) };
 }
 
 template <typename Container>
@@ -321,13 +388,13 @@ void benchmarkFind()
 		const auto container = makeContainer<Container>(elementCount);
 		// Absent keys are spread over the same range as the present ones
 		const auto keys = makeKeys<typename Container::key_type>(present ? 0 : elementCount, elementCount);
-		const auto lookups = randomIndices(lookupCount, elementCount);
+		auto lookups = randomIndexSets(lookupCount, elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			meter.measure([&] {
 				uint64_t sum = 0;
-				for (const uint32_t index : lookups)
+				for (const uint32_t index : lookups.next())
 					sum += valueIfFound(container, keys[index]);
 
 				return sum;
@@ -384,18 +451,18 @@ void benchmarkFindInOneOfMany()
 	}
 }
 
-// For a few entries, the figure includes Catch2's own cost of a run, which is not small next to the iteration
+// For a few entries, the cost of a run is not small next to the iteration: Catch2's own, and that of taking the next container
 template <typename Container>
 void benchmarkIteration()
 {
 	forEachElementCount<Container>([](size_t elementCount) {
-		const auto container = makeContainer<Container>(elementCount);
+		auto containers = makeContainersToRead<Container>(elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			meter.measure([&container] {
+			meter.measure([&containers] {
 				uint64_t sum = 0;
-				for (const auto& entry : container)
+				for (const auto& entry : containers.next())
 				{
 					if constexpr (Map<Container>)
 						sum += valueOf(entry.first) + valueOf(entry.second);
@@ -414,13 +481,13 @@ template <typename Container>
 void benchmarkFillByInsertions()
 {
 	forEachElementCount<Container>([](size_t elementCount) {
-		const auto entries = makeEntries<Container>(0, elementCount);
+		auto entrySets = makeEntrySets<Container>(elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			meter.measure([&entries] {
+			meter.measure([&entrySets] {
 				Container container;
-				for (const auto& entry : entries)
+				for (const auto& entry : entrySets.next())
 					insertCopied(container, entry);
 
 				return container.size();
@@ -433,11 +500,11 @@ template <typename Container>
 void benchmarkFillFromRange()
 {
 	forEachElementCount<Container>([](size_t elementCount) {
-		const auto entries = makeEntries<Container>(0, elementCount);
+		auto entrySets = makeEntrySets<Container>(elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			meter.measure([&entries] { return makeContainer<Container>(entries).size(); });
+			meter.measure([&entrySets] { return makeContainer<Container>(entrySets.next()).size(); });
 		};
 	});
 }
@@ -446,12 +513,12 @@ template <typename Container>
 void benchmarkCopyConstruction()
 {
 	forEachElementCount<Container>([](size_t elementCount) {
-		const auto container = makeContainer<Container>(elementCount);
+		auto containers = makeContainersToRead<Container>(elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			meter.measure([&container] {
-				const Container copy = container;
+			meter.measure([&containers] {
+				const Container copy = containers.next();
 				return copy.size();
 			});
 		};
@@ -466,12 +533,12 @@ void benchmarkReplacement()
 		auto container = makeContainer<Container>(elementCount);
 		const auto entries = makeEntries<Container>(0, elementCount);
 		const auto keys = makeKeys<typename Container::key_type>(0, elementCount);
-		const auto replacements = randomIndices(replacementCount, elementCount);
+		auto replacements = randomIndexSets(replacementCount, elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
 			meter.measure([&] {
-				for (const uint32_t index : replacements)
+				for (const uint32_t index : replacements.next())
 				{
 					container.erase(keys[index]);
 					insertCopied(container, entries[index]);
@@ -485,9 +552,14 @@ void benchmarkReplacement()
 
 // One prepared object per run, outside the measured region: the cases using it consume the object
 template <typename T>
-[[nodiscard]] std::vector<T> copyPerRun(const Catch::Benchmark::Chronometer& meter, const T& original)
+[[nodiscard]] std::vector<T> copyPerRun(const Catch::Benchmark::Chronometer& meter, takenInTurn<T>& originals)
 {
-	return std::vector<T>(static_cast<size_t>(meter.runs()), original);
+	std::vector<T> copies;
+	copies.reserve(static_cast<size_t>(meter.runs()));
+	for (int run = 0; run < meter.runs(); ++run)
+		copies.push_back(originals.next());
+
+	return copies;
 }
 
 // For the element types that a move makes cheaper: compare with the rows of the case that copies the entries
@@ -496,11 +568,11 @@ void benchmarkFillByMovingIn()
 {
 	for (const size_t elementCount : bulkElementCounts)
 	{
-		const auto entries = makeEntries<Container>(0, elementCount);
+		auto entrySets = makeEntrySets<Container>(elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			auto entriesPerRun = copyPerRun(meter, entries);
+			auto entriesPerRun = copyPerRun(meter, entrySets);
 
 			meter.measure([&entriesPerRun](int run) {
 				Container container;
@@ -517,17 +589,25 @@ void benchmarkFillByMovingIn()
 template <typename Container>
 void benchmarkRangeIntoFilled()
 {
+	struct containerAndRange
+	{
+		Container container;
+		std::vector<Entry<Container>> added;
+	};
+
 	for (const size_t elementCount : bulkElementCounts)
 	{
-		const auto original = makeContainer<Container>(elementCount);
-		const auto added = makeEntries<Container>(elementCount, elementCount / 4);
+		const size_t addedCount = elementCount / 4;
+		auto originals = makeSetsInTurn<Container>(elementCount + addedCount, [elementCount, addedCount](size_t firstIndex) {
+			return containerAndRange{ makeContainer<Container>(makeEntries<Container>(firstIndex, elementCount)), makeEntries<Container>(firstIndex + elementCount, addedCount) };
+		});
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			auto containers = copyPerRun(meter, original);
+			auto copies = copyPerRun(meter, originals);
 
-			meter.measure([&containers, &added](int run) {
-				Container& container = containers[static_cast<size_t>(run)];
+			meter.measure([&copies](int run) {
+				auto& [container, added] = copies[static_cast<size_t>(run)];
 				container.insert(added.begin(), added.end());
 				return container.size();
 			});
@@ -540,11 +620,11 @@ void benchmarkEraseIf()
 {
 	for (const size_t elementCount : bulkElementCounts)
 	{
-		const auto original = makeContainer<Container>(elementCount);
+		auto originals = makeContainers<Container>(elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			auto containers = copyPerRun(meter, original);
+			auto containers = copyPerRun(meter, originals);
 
 			meter.measure([&containers](int run) {
 				return erase_if(containers[static_cast<size_t>(run)], makePredicate());
@@ -553,7 +633,6 @@ void benchmarkEraseIf()
 	}
 }
 
-// Every run erases the same entries, so the CPU may learn which ones, at the smaller sizes
 [[nodiscard]] auto keyIsOdd()
 {
 	return [](const auto& entry) {
@@ -575,14 +654,14 @@ template <typename Container> void benchmarkEraseRandomHalf() { benchmarkEraseIf
 template <typename Container> void benchmarkEraseEveryEighth() { benchmarkEraseIf<Container, everyEighth>(); }
 
 template <typename Container>
-[[nodiscard]] std::vector<Entry<Container>> makeSortedEntries(size_t count)
+[[nodiscard]] std::vector<Entry<Container>> makeSortedEntries(size_t firstIndex, size_t count)
 {
-	auto entries = makeEntries<Container>(0, count);
+	auto entries = makeEntries<Container>(firstIndex, count);
 	std::sort(entries.begin(), entries.end()); // The keys are unique, so the mapped values are never compared
 	return entries;
 }
 
-// The container grows from empty by ranges of ten entries, each past the last key
+// The container grows from empty by ranges of ten entries, each past the last key: the comparisons give the same results in every run, whatever the keys
 template <typename Container>
 void benchmarkSmallRangesAtEnd()
 {
@@ -590,7 +669,7 @@ void benchmarkSmallRangesAtEnd()
 
 	for (const size_t elementCount : bulkElementCounts)
 	{
-		const auto entries = makeSortedEntries<Container>(elementCount);
+		const auto entries = makeSortedEntries<Container>(0, elementCount);
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
@@ -616,39 +695,50 @@ void benchmarkMerges()
 	constexpr size_t roundCount = 8;
 	constexpr size_t mergedSize = 8;
 
+	struct mergeData
+	{
+		std::vector<Entry<Container>> existing;
+		std::vector<Container> merged;
+		std::vector<Entry<Container>> appended; // Past all other keys
+	};
+
 	for (const size_t elementCount : bulkElementCounts)
 	{
 		const size_t totalCount = elementCount + roundCount * (mergedSize + 1);
 
-		// First the container's own entries, then the ones to merge, both in random order, then the ones past all other keys
-		auto entries = makeSortedEntries<Container>(totalCount);
-		const auto appendedBegin = entries.end() - static_cast<std::ptrdiff_t>(roundCount);
-		std::shuffle(entries.begin(), appendedBegin, std::mt19937{ 20261223u });
-		const auto mergedBegin = entries.begin() + static_cast<std::ptrdiff_t>(elementCount);
+		auto dataSets = makeSetsInTurn<Container>(totalCount, [elementCount, totalCount](size_t firstIndex) {
+			auto entries = makeSortedEntries<Container>(firstIndex, totalCount);
+			const auto appendedBegin = entries.end() - static_cast<std::ptrdiff_t>(roundCount);
+			std::shuffle(entries.begin(), appendedBegin, std::mt19937{ static_cast<uint32_t>(firstIndex) });
+			const auto mergedBegin = entries.begin() + static_cast<std::ptrdiff_t>(elementCount);
 
-		std::vector<Container> mergedOriginals;
-		for (size_t round = 0; round < roundCount; ++round)
-		{
-			const auto first = mergedBegin + static_cast<std::ptrdiff_t>(round * mergedSize);
-			mergedOriginals.emplace_back(first, first + static_cast<std::ptrdiff_t>(mergedSize));
-		}
+			mergeData data{ { entries.begin(), mergedBegin }, {}, { appendedBegin, entries.end() } };
+			for (size_t round = 0; round < roundCount; ++round)
+			{
+				const auto first = mergedBegin + static_cast<std::ptrdiff_t>(round * mergedSize);
+				data.merged.emplace_back(first, first + static_cast<std::ptrdiff_t>(mergedSize));
+			}
+
+			return data;
+		});
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			// Not copyPerRun: a copy would not have the reserved capacity
-			std::vector<Container> containers(static_cast<size_t>(meter.runs()));
-			for (Container& container : containers)
+			auto dataPerRun = copyPerRun(meter, dataSets);
+			// Filled here, not in the data sets: a copy would not have the reserved capacity
+			std::vector<Container> containers(dataPerRun.size());
+			for (size_t run = 0; run < containers.size(); ++run)
 			{
 				if constexpr (Reservable<Container>)
-					container.reserve(totalCount * capacityFactor);
-				container.insert(entries.begin(), mergedBegin);
+					containers[run].reserve(totalCount * capacityFactor);
+				containers[run].insert(dataPerRun[run].existing.begin(), dataPerRun[run].existing.end());
 			}
-			auto mergedPerRun = copyPerRun(meter, mergedOriginals);
 
 			meter.measure([&](int run) {
 				Container& container = containers[static_cast<size_t>(run)];
-				auto appended = appendedBegin;
-				for (Container& merged : mergedPerRun[static_cast<size_t>(run)])
+				mergeData& data = dataPerRun[static_cast<size_t>(run)];
+				auto appended = data.appended.cbegin();
+				for (Container& merged : data.merged)
 				{
 					container.merge(std::move(merged));
 					insertCopied(container, *appended++);
@@ -670,32 +760,39 @@ enum class MergedKeys { New, NewWithSpareCapacity, Present };
 template <typename Container, MergedKeys mergedKeys>
 void benchmarkMergeOfEqualSize()
 {
+	struct twoContainers
+	{
+		Container container;
+		Container merged;
+	};
+
 	for (const size_t elementCount : bulkElementCounts)
 	{
-		const auto sortedEntries = makeSortedEntries<Container>(2 * elementCount);
-		std::vector<Entry<Container>> existing;
-		std::vector<Entry<Container>> other;
-		for (size_t i = 0; i < sortedEntries.size(); i += 2)
-		{
-			existing.push_back(sortedEntries[i]);
-			other.push_back(sortedEntries[mergedKeys == MergedKeys::Present ? i : i + 1]);
-		}
-		const auto original = makeContainer<Container>(existing);
-		const auto mergedOriginal = makeContainer<Container>(other);
+		auto originals = makeSetsInTurn<Container>(2 * elementCount, [elementCount](size_t firstIndex) {
+			const auto sortedEntries = makeSortedEntries<Container>(firstIndex, 2 * elementCount);
+			std::vector<Entry<Container>> existing;
+			std::vector<Entry<Container>> other;
+			for (size_t i = 0; i < sortedEntries.size(); i += 2)
+			{
+				existing.push_back(sortedEntries[i]);
+				other.push_back(sortedEntries[mergedKeys == MergedKeys::Present ? i : i + 1]);
+			}
+
+			return twoContainers{ makeContainer<Container>(existing), makeContainer<Container>(other) };
+		});
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			auto containers = copyPerRun(meter, original);
-			auto mergedPerRun = copyPerRun(meter, mergedOriginal);
+			auto copies = copyPerRun(meter, originals);
 			if constexpr (mergedKeys == MergedKeys::NewWithSpareCapacity && Reservable<Container>)
 			{
-				for (Container& container : containers)
-					container.reserve(2 * elementCount);
+				for (twoContainers& copy : copies)
+					copy.container.reserve(2 * elementCount);
 			}
 
-			meter.measure([&](int run) {
-				Container& container = containers[static_cast<size_t>(run)];
-				container.merge(std::move(mergedPerRun[static_cast<size_t>(run)]));
+			meter.measure([&copies](int run) {
+				auto& [container, merged] = copies[static_cast<size_t>(run)];
+				container.merge(std::move(merged));
 				return container.size();
 			});
 		};
@@ -712,12 +809,14 @@ void benchmarkComputedRange()
 {
 	for (const size_t elementCount : bulkElementCounts)
 	{
-		// Not size_t indices: the distance between them is a 128-bit integer class under MSVC
-		const auto entries = std::views::iota(uint32_t{ 0 }, static_cast<uint32_t>(elementCount)) | std::views::transform(&makeEntry<Container>);
+		auto firstIndices = makeSetsInTurn<Container>(elementCount, [](size_t firstIndex) { return static_cast<uint32_t>(firstIndex); });
 
 		BENCHMARK_ADVANCED(caseName<Container>(elementCount))(Catch::Benchmark::Chronometer meter)
 		{
-			meter.measure([&entries] {
+			meter.measure([&firstIndices, elementCount] {
+				// Not size_t indices: the distance between them is a 128-bit integer class under MSVC
+				const uint32_t first = firstIndices.next();
+				const auto entries = std::views::iota(first, first + static_cast<uint32_t>(elementCount)) | std::views::transform(&makeEntry<Container>);
 				Container container;
 				container.insert(entries.begin(), entries.end());
 				return container.size();

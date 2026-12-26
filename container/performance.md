@@ -219,60 +219,72 @@ Containers whose code did not change between two builds read 0.91-1.09x in 90% o
 
 A figure is the other container's time over `flat_map`'s: above 1, `flat_map` is faster. A range spans the sizes of its column.
 The key and the value have the same type. "One of many" looks up in a random one of 7'800 to 125'000 small containers, mostly outside the L2 cache; the other lookups use one container that stays in the cache.
-Both tables have the fastest sample of two passes: the PC was not idle. Between the passes, 90% of the cases read within 1.10x.
+Both tables have the fastest sample of two passes (2026-12-27). Between the passes, 90% of the cases read within 1.08x.
 
 | Case | Type | `std::map`: 2-16 | 32-256 | 1000, 10'000 | `std::unordered_map`: 2-16 | 32-256 | 1000, 10'000 |
 |---|---|---|---|---|---|---|---|
-| Find a present key | `int` | 2.5-4.3 | 4.3-4.8 | 5.1 | 0.57-1.5 | 0.48-1.1 | 0.32-0.60 |
-|  | string | 1.2-1.3 | 1.2 | 1.3-1.4 | 0.90-2.8 | 0.57-0.87 | 0.36-0.51 |
-| Find an absent key | `int` | 0.87-2.5 | 3.0-3.9 | 4.3-6.0 | 0.26-3.5 | 0.46-1.2 | 0.53-0.93 |
-|  | string | 1.1-1.2 | 1.01-1.1 | 1.1 | 0.65-2.7 | 0.49-0.82 | 0.25-0.41 |
-| Find in one of many, 4-64 entries | `int` | 2.7-4.0 | 5.9 |  | 1.3-2.4 | 1.4 |  |
-|  | string | 1.8-2.1 | 1.9 |  | 0.89-1.8 | 0.80 |  |
-| Iteration | `int` | 2.4-7.0 | 6.1-8.1 | 6.7-14 | 0.91-1.8 | 2.2-3.0 | 2.6-6.7 |
-|  | string | 1.6-2.9 | 2.6-4.5 | 4.3-5.0 | 0.98-1.5 | 1.3-3.0 | 2.8-3.2 |
-| Copy construction | `int` | 1.4-8.0 | 16-110 | 280-310 | 1.8-23 | 16-91 | 230-270 |
-|  | string | 1.2-1.6 | 1.6-2.0 | 1.6 | 1.7-1.9 | 2.0-2.4 | 2.0 |
-| Fill from a range | `int` | 0.98-2.8 | 3.4-3.9 | 2.7-5.8 | 1.1-2.6 | 3.4-5.5 | 0.98-3.1 |
-|  | string | 0.84-1.2 | 1.1-1.3 | 1.3 | 1.1-1.4 | 1.1-1.3 | 0.82-0.94 |
-| Fill by single insertions | `int` | 0.61-1.01 | 1.3-1.7 | 0.54-1.6 | 0.70-1.01 | 1.5-2.2 | 0.22-0.93 |
-|  | string | 0.75-0.91 | 0.66-0.92 | 0.06-0.32 | 1.02-1.2 | 0.62-1.00 | 0.04-0.24 |
-| Erase an entry and insert it again | `int` | 2.2-2.6 | 2.0-2.5 | 0.26-1.6 | 1.2-2.0 | 0.77-1.1 | 0.07-0.50 |
-|  | string | 1.3-1.4 | 0.53-1.2 | 0.03-0.19 | 1.04-1.8 | 0.28-0.79 | 0.01-0.10 |
+| Find a present key | `int` | 2.9-4.5 | 4.6-5.0 | 5.3-5.4 | 0.55-2.3 | 0.57-1.5 | 0.46-0.90 |
+|  | string | 1.2-1.3 | 1.1-1.2 | 1.2-1.3 | 0.82-2.8 | 0.54-0.81 | 0.37-0.49 |
+| Find an absent key | `int` | 1.07-3.2 | 3.4-4.2 | 5.0-5.8 | 0.26-4.8 | 0.76-1.8 | 0.67-1.2 |
+|  | string | 1.08-1.2 | 0.98-1.08 | 1.06-1.1 | 0.70-2.9 | 0.52-0.86 | 0.26-0.43 |
+| Find in one of many, 4-64 entries | `int` | 2.5-4.3 | 6.0 |  | 1.4-2.2 | 1.5 |  |
+|  | string | 1.9-2.0 | 1.8 |  | 0.86-1.8 | 0.79 |  |
+| Iteration | `int` | 2.4-11 | 12-14 | 12-15 | 0.97-3.1 | 3.9-6.0 | 4.7-6.9 |
+|  | string | 2.3-3.1 | 3.3-3.8 | 3.6-5.2 | 1.5-2.0 | 2.3-2.4 | 2.3-3.2 |
+| Copy construction | `int` | 1.6-9.8 | 19-100 | 260 | 2.0-9.4 | 18-91 | 230-240 |
+|  | string | 1.2-1.5 | 1.6-1.8 | 1.6 | 1.8-1.9 | 1.9-2.0 | 2.0 |
+| Fill from a range | `int` | 0.93-2.8 | 3.1-3.6 | 2.5-2.8 | 1.07-2.0 | 1.8-3.4 | 1.02-1.5 |
+|  | string | 0.88-2.1 | 1.4-1.5 | 1.3 | 1.1-1.2 | 0.97-1.09 | 0.81-0.86 |
+| Fill by single insertions | `int` | 0.69-1.3 | 1.6-2.1 | 0.55-1.7 | 0.70-0.95 | 1.2-1.6 | 0.23-0.89 |
+|  | string | 0.80-1.5 | 0.73-1.07 | 0.06-0.36 | 0.88-1.1 | 0.54-0.80 | 0.04-0.25 |
+| Erase an entry and insert it again | `int` | 2.1-2.5 | 2.0-2.1 | 0.33-1.5 | 0.92-2.0 | 0.63-0.89 | 0.08-0.48 |
+|  | string | 1.3-1.4 | 0.55-1.2 | 0.04-0.22 | 0.99-1.8 | 0.28-0.75 | 0.01-0.10 |
 
 Against a vector of pairs in no order, searched from the front:
 
 | Case | Type | Unsorted vector: 2-16 | 32-256 | 1000 |
 |---|---|---|---|---|
-| Find a present key | `int` | 1.9-2.8 | 3.2-5.5 | 14 |
-|  | string | 0.76-1.2 | 1.8-6.8 | 18 |
-| Find an absent key | `int` | 0.21-1.1 | 2.0-9.8 | 28 |
-|  | string | 0.39-2.1 | 2.7-13 | 32 |
-| Find in one of many, 4-64 entries | `int` | 1.00-1.4 | 2.1 |  |
-|  | string | 0.89-1.3 | 1.8 |  |
-| Iteration | `int` | 0.85-0.94 | 0.97-1.00 | 1.00 |
-|  | string | 0.76-0.89 | 0.77-0.96 | 1.07 |
-| Copy construction | `int` | 0.45-0.46 | 0.48-0.53 | 0.93 |
-|  | string | 0.87-1.03 | 0.99-1.05 | 1.03 |
-| Fill by single insertions | `int` | 0.46-0.49 | 0.48-1.4 | 2.8 |
-|  | string | 0.77-1.02 | 1.1-2.0 | 2.7 |
-| Erase an entry and insert it again | `int` | 0.19-0.60 | 0.64-1.6 | 3.3 |
-|  | string | 0.86-1.1 | 1.3-2.0 | 2.3 |
+| Find a present key | `int` | 2.4-3.2 | 3.5-5.5 | 14 |
+|  | string | 0.78-1.1 | 1.8-6.8 | 18 |
+| Find an absent key | `int` | 0.21-0.92 | 1.9-9.7 | 28 |
+|  | string | 0.42-2.0 | 2.7-13 | 33 |
+| Find in one of many, 4-64 entries | `int` | 0.91-1.4 | 2.1 |  |
+|  | string | 0.90-1.3 | 1.8 |  |
+| Iteration | `int` | 0.85-1.6 | 0.99-1.2 | 1.00 |
+|  | string | 0.90-1.01 | 0.96-1.04 | 0.86 |
+| Copy construction | `int` | 0.52-0.57 | 0.50-0.56 | 0.84 |
+|  | string | 0.83-1.01 | 0.95-0.98 | 0.98 |
+| Fill by single insertions | `int` | 0.37-0.49 | 0.35-0.91 | 2.0 |
+|  | string | 0.71-0.80 | 0.87-1.7 | 2.7 |
+| Erase an entry and insert it again | `int` | 0.41-0.46 | 0.53-1.4 | 3.0 |
+|  | string | 0.85-1.03 | 1.2-2.0 | 2.5 |
 
-- `erase_if` is 6.2-40x faster than on `std::map` for `int`, 1.5-2.0x for strings.
-- `flat_set` against `std::set`: the same picture. Filling from a range is relatively faster (2.7-8.9x for `int`, 1.4-1.8x for strings), and so is erasing and inserting for `int` (2.1-3.5x up to 256 entries).
+- Every run takes other entries or other random keys, the worst case for the CPU's branch prediction. Until 2026-12-27, most cases repeated one set of entries, which the CPU learns: the figures under Improvements were measured that way.
+  - What it learned, as the time with different sets over the time with equally many copies of one set (MSVC, i5-12600K, `int`, a separate program):
+
+    | Case | `flat_map`: 16 | 128 | 1000 | `std::map`: 16 | 128 | 1000 |
+    |---|---|---|---|---|---|---|
+    | Fill by single insertions | 1.3 | 1.6 | 1.4 | 1.6 | 2.0 | 1.6 |
+    | Fill from a range | 1.7 | 2.1 | 2.6 | 1.5 | 2.0 | 1.5 |
+    | Merge as many new keys | 1.6 | 2.9 | 3.4 | 2.7 | 3.4 | 1.6 |
+    | `erase_if`, a random half | 1.3 | 1.1 | 1.0 | 1.7 | 2.2 | 2.0 |
+    | Erase an entry and insert it again | 1.5 | 1.4 | 1.0 | 1.6 | 2.2 | 1.1 |
+
+  - Strings of 16 and 128 entries: 1.1-1.5 for `flat_map`, 1.2-1.9 for `std::map`.
+- `erase_if` against `std::map`: 28-43x faster for `int` when a random half goes, 11-18x for every 8th entry; 1.4-1.8x for strings.
+- `flat_set` against `std::set`: the same picture. Filling from a range is relatively faster (2.2-6.4x for `int`, 1.3-1.6x for strings), and so is erasing and inserting for `int` (2.3-3.4x up to 256 entries).
 - Iterating a `flat_map` of 32 or 64 `int` entries takes about 0.3 ns per entry in some builds and 0.45 in others, although the compiled loop is the same. The table has the faster figure.
-- The unsorted vector is faster for an absent `int` key up to 8 entries, for a string key up to 2 to 4, and for insertions and erasures of `int` in small maps.
+- The unsorted vector is faster for an absent `int` key up to 16 entries, for a string key up to 2 to 4, for insertions of `int` up to 256 entries, and for erasing and inserting `int` up to 64.
 - Suits:
   - data that is mostly iterated or copied, at any size
   - many small containers
-  - lookups in small containers: level with `std::unordered_map` up to about 64 `int` entries (0.57-1.5x), faster up to 8 string entries (1.7-2.8x)
-  - lookups wherever the order of the keys is needed: 2.5-5.1x faster than `std::map` for `int`, 1.2-1.4x for strings
+  - lookups in small containers: level with `std::unordered_map` up to about 64 `int` entries (0.55-2.3x), faster up to 8 string entries (1.6-2.8x)
+  - lookups wherever the order of the keys is needed: 2.9-5.4x faster than `std::map` for `int`, 1.1-1.3x for strings
   - containers that change one entry at a time, up to about 1000 `int` or 32 string entries
 - Does not suit:
   - large containers that keep changing one entry at a time
   - filling with strings by single insertions: use a range or a batch
-  - lookups alone in larger containers: `std::unordered_map` finds an `int` 1.7-3.1x faster from 128 entries, a string 1.1-2.8x faster from 16
+  - lookups alone in larger containers: `std::unordered_map` finds an `int` 1.1-2.2x faster from 128 entries, a string 1.2-2.7x faster from 16
 
 ### Improvements
 
