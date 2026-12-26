@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../compiler/compiler_hints.h"
+#include "../compiler/compiler_warnings_control.h"
 
 #include <algorithm>
 #include <assert.h>
@@ -17,6 +18,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+STORE_COMPILER_WARNINGS
+// The results of <=> are compared with a literal 0. Not with std::is_lt() and std::is_eq(): MSVC compiles these to different code.
+DISABLE_CLANG_GCC_WARNING("-Wzero-as-null-pointer-constant")
 
 namespace FlatContainerInternal {
 
@@ -2105,3 +2110,5 @@ flat_set(InputIterator, InputIterator, Compare = Compare()) -> flat_set<typename
 
 template <typename Key, typename Compare = std::less<>>
 flat_set(std::initializer_list<Key>, Compare = Compare()) -> flat_set<Key, Compare>;
+
+RESTORE_COMPILER_WARNINGS
