@@ -69,9 +69,13 @@ Header-only C++20 utility library covering generic containers, compile-time prog
 | `utility/named_type_wrapper.hpp` | Lightweight strong-ish named wrapper for trivial values, with macros declaring named types tagged by their own name. |
 | `utility/on_scope_exit.hpp` | `EXEC_ON_SCOPE_EXIT`, which calls any callable at the end of the enclosing scope. |
 
-### Catch2 support
+### Catch2 v2 support
 
 | Header | Facility |
 |---|---|
 | `3rdparty/catch2/test_main.hpp` | A test binary's `main()`, running Catch2 with interactive failure dialogs and Windows power throttling disabled. With `NO_TEST_MAIN`, a hand-written `main()` calls `runCatchSession()`, optionally with its own `Catch::Session` for extra command line options, or a default benchmark warmup time. Both fail without running anything when a test name does not select its test on the command line. |
 | `3rdparty/catch2/catch_benchmark_reporter.hpp` | The `fastest` benchmark reporter, registered by the runner in every test binary (`-r fastest`): per benchmark, the mean of the fastest third of the samples, with min, median and iterations per sample. |
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The files in `3rdparty/` and `hash/rapidhash.h` are by others, under the licenses stated in them.
