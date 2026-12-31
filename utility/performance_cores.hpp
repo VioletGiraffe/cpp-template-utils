@@ -52,11 +52,16 @@ inline void warnIfCoreParkingAllowed(bool hybrid)
 } // namespace performance_cores_detail
 #endif
 
-// Restricts the process to its fastest cores: on a hybrid CPU the performance cores, elsewhere every core.
-// Returns how many logical processors it now runs on, for sizing worker pools; 0 when the process stays unpinned.
+enum class CoreType {
+	Performance, // The fastest cores: every core of a CPU that is not hybrid
+	Efficiency // All the other cores: none on a CPU that is not hybrid, where the process stays unpinned
+};
+
+// Restricts the process to the cores of this type, out of those it may run on: a process pinned to one type cannot be moved to the other.
+// Returns how many logical processors it now runs on, for sizing worker pools; 0 when this changed nothing.
 // Once pinned, warns on stderr when the active power plan allows core parking.
 // Windows only, processor group 0 only; returns 0 elsewhere.
-inline int pinToPerformanceCores()
+inline int pinToCores([[maybe_unused]] CoreType type)
 {
 #ifdef _WIN32
 	const HANDLE process = ::GetCurrentProcess();
@@ -84,23 +89,29 @@ inline int pinToPerformanceCores()
 			fastestClass = cpuSet.EfficiencyClass;
 	});
 
-	DWORD_PTR fastestMask = 0;
+	DWORD_PTR mask = 0;
 	forEachCpuSet([&](const auto& cpuSet) {
-		if (cpuSet.EfficiencyClass == fastestClass)
-			fastestMask |= DWORD_PTR{ 1 } << cpuSet.LogicalProcessorIndex;
+		if ((cpuSet.EfficiencyClass == fastestClass) == (type == CoreType::Performance))
+			mask |= DWORD_PTR{ 1 } << cpuSet.LogicalProcessorIndex;
 	});
 
 	// Never widened: a job object or the launcher may already restrict the process
 	DWORD_PTR processMask = 0, systemMask = 0;
 	if (!::GetProcessAffinityMask(process, &processMask, &systemMask))
 		return 0;
-	fastestMask &= processMask;
-	if (fastestMask == 0 || !::SetProcessAffinityMask(process, fastestMask))
+	mask &= processMask;
+	if (mask == 0 || !::SetProcessAffinityMask(process, mask))
 		return 0;
 
 	performance_cores_detail::warnIfCoreParkingAllowed(fastestClass > 0);
-	return std::popcount(static_cast<uint64_t>(fastestMask));
+	return std::popcount(static_cast<uint64_t>(mask));
 #else
 	return 0;
 #endif
+}
+
+// See pinToCores()
+inline int pinToPerformanceCores()
+{
+	return pinToCores(CoreType::Performance);
 }
